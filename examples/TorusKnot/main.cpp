@@ -238,9 +238,9 @@ int main(int argc, char** argv)
             call.colorTargets = {{.image = image, .clearColor = {background[0], background[1], background[2], 1.0f}}};
             call.depthTarget = {.image = aliasedDepth, .store = false};
         }
-        kiln.call(call);
+        kiln.record(call);
 
-        window.present();
+        window.present(); // submits the draw
     }
     return 0;
 }

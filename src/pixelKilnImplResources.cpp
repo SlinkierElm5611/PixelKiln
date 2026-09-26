@@ -290,19 +290,22 @@ void PixelKilnImpl::uploadBuffer(uint64_t buffer, const void* data, uint64_t siz
         throw std::invalid_argument("PixelKiln: uploadBuffer range is outside the buffer");
     }
     Ring &ring = uploadRing();
-    // Each piece waits for the all queue to be done with the buffer (e.g. the call reading its previous contents).
+    // The copy waits for the all queue to be done with the buffer (e.g. the call reading its previous contents). If a
+    // call still in the all batch uses it, both batches are submitted now: the copy can't go in a transfer batch
+    // submitted before that call.
     const uint64_t waitAll = submittedValue(target.lastAllUse);
-    // Large uploads are staged a piece at a time, later pieces wait for ring space as earlier ones land.
+    // Large uploads are staged a piece at a time. When the ring is full, allocateRing waits for the oldest staged
+    // uploads, submitting the open transfer batch first when it holds them (e.g. this upload's earlier pieces).
     for (uint64_t done = 0; done < size; done += UPLOAD_CHUNK_SIZE) {
         const uint64_t chunk = std::min(UPLOAD_CHUNK_SIZE, size - done);
         const uint64_t stagingOffset = allocateRing(ring, chunk, stagingAlignment(m_physicalDeviceProperties.limits));
         std::memcpy(static_cast<char*>(ring.staging.mapped) + stagingOffset, static_cast<const char*>(data) + done,
                     chunk);
-        vk::CommandBuffer commandBuffer = beginCommands(QUEUE_TRANSFER);
+        vk::CommandBuffer commandBuffer = transferCommands(waitAll);
         transferBarrier(commandBuffer);
         vk::BufferCopy region{stagingOffset, offset + done, chunk};
         commandBuffer.copyBuffer(ring.staging.buffer, target.buffer, region);
-        target.lastTransferUse = submitCommands(QUEUE_TRANSFER, commandBuffer, waitAll);
+        target.lastTransferUse = m_transferValue + 1;
         ring.regions.push_back({stagingOffset, chunk, target.lastTransferUse});
     }
 }
@@ -318,15 +321,16 @@ void PixelKilnImpl::downloadBuffer(uint64_t buffer, void* data, uint64_t size, u
     }
     reserveReadback(std::min(size, READBACK_MAX_SIZE));
     const uint64_t waitAll = submittedValue(source.lastAllUse);
-    // Downloads larger than the readback buffer are read back a piece at a time.
+    // Downloads larger than the readback buffer are read back a piece at a time. Each piece goes with the open
+    // transfer batch, after any upload into the buffer recorded in it, and submits it.
     for (uint64_t done = 0; done < size; done += m_readback.size) {
         const uint64_t chunk = std::min(m_readback.size, size - done);
-        vk::CommandBuffer commandBuffer = beginCommands(QUEUE_TRANSFER);
+        vk::CommandBuffer commandBuffer = transferCommands(waitAll);
         transferBarrier(commandBuffer);
         vk::BufferCopy region{offset + done, 0, chunk};
         commandBuffer.copyBuffer(source.buffer, m_readback.buffer, region);
         hostBarrier(commandBuffer);
-        source.lastTransferUse = submitCommands(QUEUE_TRANSFER, commandBuffer, waitAll);
+        source.lastTransferUse = m_transferValue + 1;
         waitValue(QUEUE_TRANSFER, source.lastTransferUse);
         readStagingBuffer(m_readback, 0, static_cast<char*>(data) + done, chunk);
     }
@@ -486,6 +490,9 @@ void PixelKilnImpl::uploadImage(uint64_t image, const void* data, uint64_t size)
     if (!data || size != expectedSize) {
         throw std::invalid_argument("PixelKiln: uploadImage needs data of exactly width * height * texel size bytes");
     }
+    // The copy waits for the all queue to be done with the image. If a call still in the all batch uses it, both
+    // batches are submitted now (see uploadBuffer).
+    const uint64_t waitAll = submittedValue(target.lastAllUse);
     // Small images go through the upload ring. Large ones (usually loaded once) get their own staging buffer.
     const bool useRing = size <= UPLOAD_CHUNK_SIZE;
     StagingBuffer staging;
@@ -498,25 +505,24 @@ void PixelKilnImpl::uploadImage(uint64_t image, const void* data, uint64_t size)
         staging = createStagingBuffer(size, false);
     }
     std::memcpy(static_cast<char*>(staging.mapped) + stagingOffset, data, size);
-    const uint64_t waitAll = submittedValue(target.lastAllUse);
-    uint64_t value;
+    vk::CommandBuffer commandBuffer;
     try {
-        vk::CommandBuffer commandBuffer = beginCommands(QUEUE_TRANSFER);
-        // The whole image is overwritten, so its old contents can be discarded.
-        transferImageBarrier(commandBuffer, target.image, target.aspect, vk::ImageLayout::eUndefined,
-                             vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
-        vk::BufferImageCopy region{};
-        region.bufferOffset = stagingOffset;
-        region.imageSubresource = vk::ImageSubresourceLayers(target.aspect, 0, 0, 1);
-        region.imageExtent = vk::Extent3D(target.desc.width, target.desc.height, 1);
-        commandBuffer.copyBufferToImage(staging.buffer, target.image, vk::ImageLayout::eTransferDstOptimal, region);
-        value = submitCommands(QUEUE_TRANSFER, commandBuffer, waitAll);
+        commandBuffer = transferCommands(waitAll);
     } catch (...) {
         if (!useRing) {
             destroyStagingBuffer(staging);
         }
         throw;
     }
+    // The whole image is overwritten, so its old contents can be discarded.
+    transferImageBarrier(commandBuffer, target.image, target.aspect, vk::ImageLayout::eUndefined,
+                         vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+    vk::BufferImageCopy region{};
+    region.bufferOffset = stagingOffset;
+    region.imageSubresource = vk::ImageSubresourceLayers(target.aspect, 0, 0, 1);
+    region.imageExtent = vk::Extent3D(target.desc.width, target.desc.height, 1);
+    commandBuffer.copyBufferToImage(staging.buffer, target.image, vk::ImageLayout::eTransferDstOptimal, region);
+    const uint64_t value = m_transferValue + 1;
     target.layout = vk::ImageLayout::eTransferDstOptimal;
     target.lastTransferUse = value;
     if (useRing) {
@@ -526,6 +532,13 @@ void PixelKilnImpl::uploadImage(uint64_t image, const void* data, uint64_t size)
         deferDestroy(0, value, [allocator, staging]() {
             vmaDestroyBuffer(allocator, staging.buffer, staging.allocation);
         });
+        m_transferBatch.stagingBytes += size;
+    }
+    m_transferBatch.uploadedImages.push_back(image);
+    // Staging buffers of their own aren't bounded by the ring: once they add up to as much, the batch is submitted so
+    // they are freed as the copies land instead of piling up until the next flush.
+    if (m_transferBatch.stagingBytes >= UPLOAD_RING_SIZE) {
+        flushTransferBatch();
     }
 }
 
@@ -553,6 +566,7 @@ void PixelKilnImpl::downloadImage(uint64_t image, void* data, uint64_t size) {
     if (!data || size != expectedSize) {
         throw std::invalid_argument("PixelKiln: downloadImage needs room for exactly width * height * texel size bytes");
     }
+    const uint64_t waitAll = submittedValue(source.lastAllUse);
     // Through the readback buffer, or a staging buffer of its own when larger than it may grow.
     const bool useReadback = size <= READBACK_MAX_SIZE;
     StagingBuffer staging;
@@ -562,10 +576,9 @@ void PixelKilnImpl::downloadImage(uint64_t image, void* data, uint64_t size) {
     } else {
         staging = createStagingBuffer(size, true);
     }
-    const uint64_t waitAll = submittedValue(source.lastAllUse);
-    uint64_t value;
+    // Goes with the open transfer batch, after any upload into the image recorded in it, and submits it.
     try {
-        vk::CommandBuffer commandBuffer = beginCommands(QUEUE_TRANSFER);
+        vk::CommandBuffer commandBuffer = transferCommands(waitAll);
         transferBarrier(commandBuffer); // after the previous download into the readback buffer
         transferImageBarrier(commandBuffer, source.image, source.aspect, source.layout,
                              vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
@@ -574,13 +587,14 @@ void PixelKilnImpl::downloadImage(uint64_t image, void* data, uint64_t size) {
         region.imageExtent = vk::Extent3D(source.desc.width, source.desc.height, 1);
         commandBuffer.copyImageToBuffer(source.image, vk::ImageLayout::eTransferSrcOptimal, staging.buffer, region);
         hostBarrier(commandBuffer);
-        value = submitCommands(QUEUE_TRANSFER, commandBuffer, waitAll);
+        flushTransferBatch();
     } catch (...) {
         if (!useReadback) {
             destroyStagingBuffer(staging);
         }
         throw;
     }
+    const uint64_t value = m_transferValue;
     source.layout = vk::ImageLayout::eTransferSrcOptimal;
     source.lastTransferUse = value;
     waitValue(QUEUE_TRANSFER, value);

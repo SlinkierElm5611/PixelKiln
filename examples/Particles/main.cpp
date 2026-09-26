@@ -140,7 +140,7 @@ int main(int argc, char** argv)
         simulateCall.program = simulate;
         simulateCall.bindings = {{.resource = particleBuffer}, {.data = &simulateParams, .size = sizeof(simulateParams)}};
         simulateCall.groupCountX = count / 256;
-        kiln.call(simulateCall);
+        kiln.record(simulateCall);
 
         // 2. Fade the previous trails.
         const float fadeColor[4] = {0.0f, 0.0f, 0.0f, 0.12f};
@@ -150,7 +150,7 @@ int main(int argc, char** argv)
         fadeCall.bindings = {{.data = fadeColor, .size = sizeof(fadeColor)}};
         fadeCall.colorTargets = {{trail, clearTrail, {0.0f, 0.0f, 0.0f, 1.0f}}};
         fadeCall.vertexCount = 3;
-        kiln.call(fadeCall);
+        kiln.record(fadeCall);
 
         // 3. Draw the particles on top, straight from the buffer the simulation wrote.
         const float pointParams[2] = {aspect, 0.35f};
@@ -161,7 +161,10 @@ int main(int argc, char** argv)
         pointsCall.colorTargets = {{trail, false}};
         pointsCall.vertexBuffers = {particleBuffer};
         pointsCall.vertexCount = count;
-        kiln.call(pointsCall);
+        kiln.record(pointsCall);
+        // Steps 1-3 go to the GPU as one submission. It is flushed on its own, before the blit is recorded: the blit's
+        // submission waits for the window to release the swapchain image, this one doesn't.
+        kiln.flush();
 
         // 4. Show the trail image in the window.
         const float scale[2] = {1.0f, 1.0f};
@@ -172,9 +175,9 @@ int main(int argc, char** argv)
                              {.data = scale, .size = sizeof(scale)}};
         blitCall.colorTargets = {{image, true}};
         blitCall.vertexCount = 3;
-        kiln.call(blitCall);
+        kiln.record(blitCall);
 
-        window.present();
+        window.present(); // submits the blit
     }
     return 0;
 }

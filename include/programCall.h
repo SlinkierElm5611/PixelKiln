@@ -12,7 +12,7 @@
 #include "samplerDesc.h"
 
 struct CallBinding {
-    const void* data = nullptr; // BUFFER: uniform bytes, copied during call() so the caller may free them right after
+    const void* data = nullptr; // BUFFER: uniform bytes, copied during record()/call(), may be freed right after
     uint64_t size = 0;
     uint64_t resource = 0; // STORAGE_BUFFER: buffer handle. SAMPLER / STORAGE_IMAGE: image handle
     SamplerDesc sampler{}; // SAMPLER only
@@ -69,7 +69,7 @@ struct ProgramCall {
     const void* pushConstants = nullptr;
     // Optional name for this call's recorded commands, visible in graphics debuggers (RenderDoc, Nsight) attached to
     // the process via VK_EXT_debug_utils. Ignored (no cost) if the extension isn't available. Only read during
-    // call(), never retained.
+    // record()/call(), never retained.
     const char* debugLabel = nullptr;
 
     // PROGRAM_TYPE_COMPUTE

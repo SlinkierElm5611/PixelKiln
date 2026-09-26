@@ -12,6 +12,12 @@
 #include "vulkanTranslate.h"
 
 uint64_t PixelKilnImpl::call(const ProgramCall &call) {
+    const uint64_t ticket = record(call);
+    flush();
+    return ticket;
+}
+
+uint64_t PixelKilnImpl::record(const ProgramCall &call) {
     collectGarbage();
     Program &program = getProgram(call.program);
     if (call.type != program.type) {
@@ -178,7 +184,6 @@ uint64_t PixelKilnImpl::call(const ProgramCall &call) {
     }
 
     // Step 1: the uniform data goes straight into the ring the GPU reads it from.
-    const uint64_t ticket = m_allValue + 1;
     uint64_t uniformBase = 0;
     if (uniformSize > 0) {
         uniformBase = allocateRing(m_uniformRing, uniformSize, uniformAlignment);
@@ -247,8 +252,8 @@ uint64_t PixelKilnImpl::call(const ProgramCall &call) {
         }
     };
 
-    // A swapchain image used for the first time since it was acquired: the batch waits for the acquire. Calls already
-    // in the batch are submitted first, so they don't wait for the window as well.
+    // A swapchain image used for the first time since it was acquired: the batch waits for the acquire, all of it
+    // (flush() before recording the call lets the work recorded so far start without waiting for the window).
     std::vector<Swapchain*> acquiredSwapchains;
     for (const UsedImage &used : usedImages) {
         if (used.image->swapchain) {
@@ -258,11 +263,10 @@ uint64_t PixelKilnImpl::call(const ProgramCall &call) {
             }
         }
     }
-    if (!acquiredSwapchains.empty() && m_batch.callCount > 0) {
-        flushBatch();
-    }
 
-    // Step 3: record the program into the open batch.
+    // Step 3: record the program into the open batch. The ring allocation above may have submitted batches, nothing
+    // does from here on.
+    const uint64_t ticket = m_allValue + 1;
     vk::CommandBuffer commandBuffer = batchCommands();
 
     // Visible in graphics debuggers (RenderDoc, Nsight) as a named region around this call's recorded commands.
@@ -393,20 +397,20 @@ uint64_t PixelKilnImpl::call(const ProgramCall &call) {
         endDebugLabel(commandBuffer);
     }
 
-    // The batch waits for any pending upload into a resource this call uses.
+    // The batch waits for any upload into a resource this call uses. Uploads still in the transfer batch are submitted
+    // before this batch.
     m_allValue = ticket;
-    m_batch.callCount++;
     for (Buffer* buffer : usedBuffers) {
-        m_batch.waitTransfer = std::max(m_batch.waitTransfer, buffer->lastTransferUse);
+        m_allBatch.waitValue = std::max(m_allBatch.waitValue, buffer->lastTransferUse);
         buffer->lastAllUse = ticket;
     }
     for (const UsedImage &used : usedImages) {
-        m_batch.waitTransfer = std::max(m_batch.waitTransfer, used.image->lastTransferUse);
+        m_allBatch.waitValue = std::max(m_allBatch.waitValue, used.image->lastTransferUse);
         used.image->lastAllUse = ticket;
     }
     for (Swapchain* swapchain : acquiredSwapchains) {
         AcquireSemaphore &acquire = swapchain->acquireSemaphores[static_cast<size_t>(swapchain->pendingAcquire)];
-        m_batch.acquireWaits.push_back(acquire.semaphore);
+        m_allBatch.acquireWaits.push_back(acquire.semaphore);
         acquire.allValue = ticket;
         swapchain->pendingAcquire = -1;
     }
@@ -416,12 +420,6 @@ uint64_t PixelKilnImpl::call(const ProgramCall &call) {
     }
     if (uniformSize > 0) {
         m_uniformRing.regions.push_back({uniformBase, uniformSize, ticket});
-    }
-
-    // Submitted right away while the all queue has nothing to do, otherwise batched with the calls that follow until
-    // the queue runs dry, the batch is full, or something needs the results.
-    if (m_batch.callCount >= MAX_BATCH_CALLS || completedValue(QUEUE_ALL) >= m_allSubmitted) {
-        flushBatch();
     }
     return ticket;
 }

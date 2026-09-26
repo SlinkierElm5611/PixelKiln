@@ -19,7 +19,7 @@ declares its `UniformBindings`: entry `i` is binding `i` of descriptor set 0 in 
 
 | Binding type | What the call provides |
 |---|---|
-| `UNIFORM_BINDING_TYPE_BUFFER` | the uniform bytes themselves (`data`, `size`), copied during the call |
+| `UNIFORM_BINDING_TYPE_BUFFER` | the uniform bytes themselves (`data`, `size`), copied by `record()`/`call()` |
 | `UNIFORM_BINDING_TYPE_STORAGE_BUFFER` | a buffer handle |
 | `UNIFORM_BINDING_TYPE_SAMPLER` | an image handle and a `SamplerDesc` |
 | `UNIFORM_BINDING_TYPE_STORAGE_IMAGE` | an image handle |
@@ -31,9 +31,10 @@ Large data (vertex, index and storage buffers, textures) is uploaded by the prog
 ## Calls
 
 A program is run by passing a `ProgramCall` to `call()`. The call copies its uniform data into a ring buffer the GPU
-reads it from, records the program for the all queue, and returns a ticket without waiting. Uploads and downloads run on
-the transfer queue. Each queue has a timeline semaphore, so the next upload runs while the current draw/compute
-executes. On devices with a single queue both queues refer to it.
+reads it from, records the program for the all queue, submits it together with anything recorded before it (see below),
+and returns a ticket without waiting. Uploads and downloads run on the transfer queue. Each queue has a timeline
+semaphore, so an upload submitted after a call runs while the call executes, unless it, or another upload submitted with
+it, writes a resource the call uses. On devices with a single queue both queues refer to it.
 
 ```cpp
 PixelKiln kiln;
@@ -53,14 +54,46 @@ kiln.downloadBuffer(data, results, size); // waits for the call
 kiln.destroyBuffer(data);
 ```
 
-Calls are submitted in batches: a call goes to the GPU right away when the GPU has nothing else to do, otherwise
-together with the calls that follow it, at the latest when something needs its results (`wait`, `isComplete`, a
-download, an upload into a resource it uses, `present`). `flush()` submits pending calls explicitly, e.g. before a long
-stretch of CPU work that doesn't use PixelKiln.
+`call()` is `record()` followed by `flush()`. `record()` only records the call, and uploads are recorded too. They build
+up until `flush()` submits them at once: the uploads as one transfer queue submission, then the calls as one all queue
+submission, which waits for the uploads if a call uses an uploaded resource. Recording the calls of a frame or of a
+computation and flushing once saves most of the submissions, each of which costs CPU time in the driver:
 
-Uploads return once the data is staged (uploads over 4 MiB are staged in pieces and may wait for the first ones to be
-copied); downloads block until every earlier use of the resource is done. Resources and programs can be destroyed while
-the GPU still uses them, destruction is deferred. PixelKiln is not thread-safe.
+```cpp
+for (int i = 0; i < steps; i++) {
+    kiln.record(stepCall); // nothing is submitted yet
+}
+kiln.flush(); // all the steps in one submission
+```
+
+Recorded work is submitted before `flush()` when something needs it. The recorded uploads and the recorded calls each go
+as a whole:
+
+- `wait`/`isComplete` on a recorded call's ticket, `waitIdle`, `present`: everything.
+- A download: the recorded uploads, and the recorded calls too if one of them uses the downloaded resource. The download
+  waits for what it submitted.
+- An upload into a resource that a recorded call uses: everything, the call has to see the old contents.
+- `acquireSwapchainImage` when it recreates the swapchain (after `resizeSwapchain` or a window change), and
+  `destroySwapchain`: the recorded calls (after the recorded uploads), and they wait for the GPU to finish all
+  submitted work.
+- A uniform ring full of recorded calls: everything, and `record()` waits for it. Uniform data goes into a 4 MiB ring
+  shared with submitted calls that haven't finished, each binding rounded up to the device's
+  `minUniformBufferOffsetAlignment` (up to 256 bytes): 16384 calls with one small uniform binding fill it, fewer with
+  more or larger bindings. The GPU has nothing to run while they are recorded, so in long computations `flush()` before
+  the recorded uniform data adds up to 4 MiB. When submitted calls fill the ring, `record()` only waits for the oldest.
+- An upload ring full of recorded uploads: the recorded uploads, and the upload waits for them. Buffer uploads and
+  images up to 4 MiB are staged in a 16 MiB ring shared with unfinished uploads, buffer uploads over 4 MiB in 4 MiB
+  pieces. When submitted uploads fill the ring, the upload only waits for the oldest.
+- Recorded image uploads over 4 MiB adding up to 16 MiB: the recorded uploads, without waiting. Those images get a
+  staging buffer of their own, freed once their copy is done.
+
+If a submission fails (e.g. out of memory), the function that triggered it throws and the work in it is lost: upload
+lost uploads again (their resources' contents are undefined), lost calls never run. When only the uploads' submission
+failed, the recorded calls stay recorded and go with the next submission, on those contents.
+
+Uploads return once the data is staged and are copied on the GPU once submitted; downloads block until every earlier use
+of the resource is done. Resources and programs can be destroyed while the GPU, or recorded work that isn't submitted
+yet, still uses them: destruction is deferred. PixelKiln is not thread-safe.
 
 See `examples/` for compute and windowed examples.
 
@@ -100,11 +133,18 @@ program.colorFormats = {kiln.getSwapchainInfo(swapchain).format};
 if (resized) kiln.resizeSwapchain(swapchain, framebufferWidth, framebufferHeight);
 uint64_t image = kiln.acquireSwapchainImage(swapchain);   // 0 while minimized
 call.colorTargets = {{image, true, {0.0f, 0.0f, 0.0f, 1.0f}}};
-kiln.call(call);
-kiln.present(swapchain);
+kiln.record(call);
+kiln.present(swapchain); // submits the recorded calls, then presents
 // before destroying the window:
 kiln.destroySwapchain(swapchain);
 ```
+
+`present` flushes (the recorded uploads first): the recorded calls not submitted yet go to the GPU as one submission,
+which waits for the window to release the image before any of it runs. When a frame does other work before drawing into
+the window (simulation steps, offscreen passes), `flush()` before recording the first call that uses the swapchain
+image, so that work starts right away (the examples do this). Work recorded before `acquireSwapchainImage` waits in the
+meantime too, since the acquire may sleep: record it after acquiring, or `flush()` first. And when the acquire returns 0
+nothing is presented, so work recorded before it stays recorded until something else submits it.
 
 `acquireSwapchainImage` also paces the CPU: it sleeps until fewer than `SwapchainDesc::maxFramesInFlight` (default 2)
 earlier frames are unfinished on the GPU. Set it to 1 for the lowest latency.

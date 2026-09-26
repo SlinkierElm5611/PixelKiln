@@ -105,8 +105,8 @@ TEST(compute_chained_calls)
     CHECK_EQ(wrong, 0);
 }
 
-// Calls without uniform data submit nothing to the transfer queue, so only the ordering between calls on the all
-// queue keeps each one from reading its input before the previous call finished writing it.
+// Chained calls with no uniform data and no uploads between them: only the ordering between calls on the all queue keeps
+// each one from reading its input before the previous call finished writing it.
 TEST(compute_chained_calls_without_uniforms)
 {
     PixelKiln kiln;

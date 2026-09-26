@@ -143,7 +143,7 @@ int main(int argc, char** argv)
                                  {.data = &params, .size = sizeof(params)}};
             stepCall.groupCountX = GRID_SIZE / 16;
             stepCall.groupCountY = GRID_SIZE / 16;
-            kiln.call(stepCall);
+            kiln.record(stepCall);
             current = 1 - current;
         }
 
@@ -154,7 +154,10 @@ int main(int argc, char** argv)
         colorizeCall.bindings = {{.resource = cells[current]}, {.resource = colors}, {.data = size, .size = sizeof(size)}};
         colorizeCall.groupCountX = GRID_SIZE / 16;
         colorizeCall.groupCountY = GRID_SIZE / 16;
-        kiln.call(colorizeCall);
+        kiln.record(colorizeCall);
+        // The steps and the colorizing go to the GPU as one submission. It is flushed on its own, before the blit is
+        // recorded: the blit's submission waits for the window to release the swapchain image, this one doesn't.
+        kiln.flush();
 
         ProgramCall blitCall{};
         blitCall.type = PROGRAM_TYPE_RASTER_DRAW;
@@ -163,9 +166,9 @@ int main(int argc, char** argv)
                              {.data = scale, .size = sizeof(scale)}};
         blitCall.colorTargets = {{image, true}};
         blitCall.vertexCount = 3;
-        kiln.call(blitCall);
+        kiln.record(blitCall);
 
-        window.present();
+        window.present(); // submits the blit
     }
     return 0;
 }

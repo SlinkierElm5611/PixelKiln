@@ -134,6 +134,8 @@ int main(int argc, char** argv)
         compute.bindings = {{.resource = fractal}, {.data = &params, .size = sizeof(params)}};
         compute.groupCountX = (fractalWidth + 15) / 16;
         compute.groupCountY = (fractalHeight + 15) / 16;
+        // Submitted right away (call() is record() and flush()), on its own: the blit's submission waits for the window
+        // to release the swapchain image, the fractal doesn't have to.
         kiln.call(compute);
 
         const float blitScale[2] = {1.0f, 1.0f};
@@ -144,9 +146,9 @@ int main(int argc, char** argv)
                              {.data = blitScale, .size = sizeof(blitScale)}};
         blitCall.colorTargets = {{image, true}};
         blitCall.vertexCount = 3;
-        kiln.call(blitCall);
+        kiln.record(blitCall);
 
-        window.present();
+        window.present(); // submits the blit
     }
     return 0;
 }

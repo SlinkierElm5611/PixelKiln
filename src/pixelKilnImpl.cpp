@@ -331,22 +331,28 @@ uint64_t PixelKilnImpl::submittedValue(uint64_t allValue) {
         return 0;
     }
     if (allValue > m_allSubmitted) {
-        flushBatch();
+        flushBatches();
     }
-    // A signal also covers every earlier submission on the queue, so any signal >= the ticket will do.
+    // A signal also covers every earlier submission on the queue, so any signal >= the ticket will do. A completed
+    // one first: the in-flight signals are all newer, and waiting on one would wait for unrelated work.
+    if (allValue <= m_allRetiredSignal) {
+        return m_allRetiredSignal;
+    }
     auto signal = std::lower_bound(m_allSignals.begin(), m_allSignals.end(), allValue);
-    if (signal != m_allSignals.end()) {
-        return *signal;
-    }
-    if (m_allRetiredSignal < allValue) {
+    if (signal == m_allSignals.end()) {
         throw std::logic_error("PixelKiln: waiting for a ticket that was never submitted");
     }
-    return m_allRetiredSignal;
+    return *signal;
 }
 
 void PixelKilnImpl::waitValue(QueueKind queue, uint64_t value) {
     if (queue == QUEUE_ALL) {
         value = submittedValue(value);
+    } else if (value > m_transferValue) {
+        flushTransferBatch();
+        if (value > m_transferValue) {
+            throw std::logic_error("PixelKiln: waiting for a transfer that was never recorded");
+        }
     }
     if (value == 0) {
         return;
@@ -448,23 +454,65 @@ uint64_t PixelKilnImpl::submitCommands(QueueKind queue, vk::CommandBuffer comman
 }
 
 vk::CommandBuffer PixelKilnImpl::batchCommands() {
-    if (!m_batch.commandBuffer) {
-        m_batch.commandBuffer = beginCommands(QUEUE_ALL);
+    if (!m_allBatch.commandBuffer) {
+        m_allBatch.commandBuffer = beginCommands(QUEUE_ALL);
     }
-    return m_batch.commandBuffer;
+    return m_allBatch.commandBuffer;
 }
 
-void PixelKilnImpl::flushBatch(vk::Semaphore binarySignal) {
-    if (!m_batch.commandBuffer && !binarySignal) {
+vk::CommandBuffer PixelKilnImpl::transferCommands(uint64_t waitAll) {
+    if (!m_transferBatch.commandBuffer) {
+        m_transferBatch.commandBuffer = beginCommands(QUEUE_TRANSFER);
+    }
+    m_transferBatch.waitValue = std::max(m_transferBatch.waitValue, waitAll);
+    return m_transferBatch.commandBuffer;
+}
+
+void PixelKilnImpl::flushTransferBatch() {
+    if (!m_transferBatch.commandBuffer) {
+        return;
+    }
+    Batch batch = std::move(m_transferBatch);
+    m_transferBatch = {};
+    try {
+        submitCommands(QUEUE_TRANSFER, batch.commandBuffer, batch.waitValue);
+    } catch (...) {
+        // The batch's value is already handed out: resources, ring regions, deferred destroys and the open all batch
+        // wait for it. It is signalled from the host instead, once the transfers still pending are done (a host signal
+        // can't overtake them).
+        const uint64_t value = m_transferValue + 1;
+        waitValue(QUEUE_TRANSFER, m_transferValue);
+        m_device.signalSemaphore(vk::SemaphoreSignalInfo(m_transferTimeline, value));
+        m_transferValue = value;
+        for (auto& entry : m_transferCommandBuffers) {
+            if (entry.commandBuffer == batch.commandBuffer) {
+                entry.value = value; // reusable, begin() resets it
+            }
+        }
+        // Their contents are undefined now, not in the layout the lost copy would have left them in.
+        for (uint64_t handle : batch.uploadedImages) {
+            auto image = m_images.find(handle);
+            if (image != m_images.end() && image->second.layout == vk::ImageLayout::eTransferDstOptimal) {
+                image->second.layout = vk::ImageLayout::eUndefined;
+            }
+        }
+        throw;
+    }
+}
+
+void PixelKilnImpl::flushBatches(vk::Semaphore binarySignal) {
+    flushTransferBatch();
+    if (!m_allBatch.commandBuffer && !binarySignal) {
         return;
     }
     vk::CommandBuffer commandBuffer = batchCommands();
-    Batch batch = std::move(m_batch);
-    m_batch = {};
+    Batch batch = std::move(m_allBatch);
+    m_allBatch = {};
     if (m_allValue == m_allSubmitted) {
-        m_allValue++; // nothing took a ticket (a call threw after opening the batch), the signal still needs a value
+        // Nothing took a ticket (a record() threw after opening the batch), the signal still needs a value.
+        m_allValue++;
     }
-    submitCommands(QUEUE_ALL, commandBuffer, batch.waitTransfer, batch.acquireWaits, binarySignal);
+    submitCommands(QUEUE_ALL, commandBuffer, batch.waitValue, batch.acquireWaits, binarySignal);
 }
 
 void PixelKilnImpl::deferDestroy(uint64_t allValue, uint64_t transferValue, std::function<void()> destroy) {
@@ -489,7 +537,7 @@ void PixelKilnImpl::collectGarbage() {
 }
 
 void PixelKilnImpl::flush() {
-    flushBatch();
+    flushBatches();
     collectGarbage();
 }
 
@@ -503,13 +551,14 @@ bool PixelKilnImpl::isComplete(uint64_t ticket) {
 
 void PixelKilnImpl::wait(uint64_t ticket) {
     if (ticket > m_allValue) {
-        throw std::invalid_argument("PixelKiln: wait on a ticket that was never returned by call()");
+        throw std::invalid_argument("PixelKiln: wait on a ticket that was never returned by record() or call()");
     }
     waitValue(QUEUE_ALL, ticket);
     collectGarbage();
 }
 
 void PixelKilnImpl::waitIdle() {
+    flushBatches();
     waitValue(QUEUE_ALL, m_allValue);
     waitValue(QUEUE_TRANSFER, m_transferValue);
     collectGarbage();
@@ -517,9 +566,9 @@ void PixelKilnImpl::waitIdle() {
 
 void PixelKilnImpl::destroyAll() {
     if (m_device) {
-        if (m_batch.commandBuffer) {
+        if (m_allBatch.commandBuffer) {
             try {
-                flushBatch(); // may hold swapchain acquire waits, which must not stay pending
+                flushBatches(); // may hold swapchain acquire waits, which must not stay pending
             } catch (...) {
             }
         }

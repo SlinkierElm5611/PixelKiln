@@ -22,12 +22,17 @@
 #include "swapchainDesc.h"
 
 // Two timeline semaphores drive everything:
-//  - the transfer timeline is signalled by every submission to the transfer queue (uploads and downloads)
+//  - the transfer timeline is signalled by every submission to the transfer queue (uploads and downloads). Transfers
+//    are recorded into an open transfer batch that signals the next value when submitted.
 //  - the all timeline is signalled by every submission to the all queue (program calls, present). Every call gets
-//    the next value as its ticket; calls are recorded into an open batch that signals its last ticket when submitted.
-// Every resource remembers the last value on each timeline that touched it. Work on one queue that touches a resource
-// waits for the other queue's last use of it, so the next transfer overlaps the current draw/compute unless it
-// actually conflicts with it. When the device only has one queue both queue references point to it.
+//    the next value as its ticket; calls are recorded into an open all batch that signals its last ticket when
+//    submitted.
+// flush() submits the transfer batch, then the all batch. Every resource remembers the last value on each timeline
+// that touched it. Work on one queue that touches a resource waits for the other queue's last use of it, so the next
+// transfer overlaps the current draw/compute unless it actually conflicts with it. A batch only ever waits for values
+// already submitted on the other queue: the transfer batch is always submitted before the all batch, and a transfer
+// touching a resource that the open all batch uses submits both batches before it is recorded. When the device only
+// has one queue both queue references point to it.
 class PixelKilnImpl
 {
 private:
@@ -89,13 +94,19 @@ private:
         vk::CommandBuffer commandBuffer;
         uint64_t value = 0; // timeline value of its last submission, UINT64_MAX while being recorded
     };
-    // All queue submission being recorded. Calls are appended to it and it is submitted when something needs its
-    // results, the all queue runs dry, or it holds MAX_BATCH_CALLS calls (see flushBatch).
+    // A queue submission being recorded: uploads and downloads for the transfer queue, calls for the all queue. It is
+    // submitted by flush(), or earlier when something needs its results (see flushBatches).
     struct Batch {
         vk::CommandBuffer commandBuffer; // null while no batch is open
-        uint32_t callCount = 0;
-        uint64_t waitTransfer = 0; // transfer value to wait for, the newest upload into anything the batch uses
-        std::vector<vk::Semaphore> acquireWaits; // swapchain acquire semaphores
+        // Value to wait for on the other queue's timeline, its newest use of anything the batch touches. Submitted by
+        // the time the batch is: the transfer batch only waits for all values already submitted, and flushBatches
+        // submits the transfer batch before the all batch.
+        uint64_t waitValue = 0;
+        std::vector<vk::Semaphore> acquireWaits; // swapchain acquire semaphores, all batch only
+        // Transfer batch only: images uploaded by it, and the size of the staging buffers of their own that large
+        // image uploads keep alive until it is submitted and done.
+        std::vector<uint64_t> uploadedImages;
+        uint64_t stagingBytes = 0;
     };
     struct DescriptorPool {
         vk::DescriptorPool pool;
@@ -132,7 +143,6 @@ private:
     static constexpr uint64_t UPLOAD_CHUNK_SIZE = UPLOAD_RING_SIZE / 4; // larger buffer uploads are staged in pieces
     static constexpr uint64_t READBACK_MIN_SIZE = 1024 * 1024;
     static constexpr uint64_t READBACK_MAX_SIZE = 32 * 1024 * 1024; // larger buffer downloads are read back in pieces
-    static constexpr uint32_t MAX_BATCH_CALLS = 128;
     static constexpr uint32_t DESCRIPTOR_POOL_SETS = 64;
     static constexpr uint32_t DESCRIPTORS_PER_TYPE = 256; // per pool, also the most a single program may declare
 
@@ -158,12 +168,13 @@ private:
     std::vector<CommandBuffer> m_transferCommandBuffers;
     vk::Semaphore m_allTimeline;
     vk::Semaphore m_transferTimeline;
-    uint64_t m_allValue = 0; // last ticket handed out, it may still be in the open batch
+    uint64_t m_allValue = 0; // last ticket handed out, it may still be in the open all batch
     uint64_t m_allSubmitted = 0; // last all value submitted
     std::deque<uint64_t> m_allSignals; // values signalled by submitted batches that haven't completed yet
     uint64_t m_allRetiredSignal = 0; // newest signalled value known to have completed
-    uint64_t m_transferValue = 0; // last transfer value submitted
-    Batch m_batch;
+    uint64_t m_transferValue = 0; // last transfer value submitted, the open transfer batch signals the next one
+    Batch m_transferBatch;
+    Batch m_allBatch;
 
     Ring m_uniformRing{{}, QUEUE_ALL, {}}; // call uniform data, the GPU reads it straight from mapped memory
     Ring m_uploadRing{{}, QUEUE_TRANSFER, {}}; // upload staging, created on first use
@@ -196,11 +207,13 @@ private:
     void createSyncObjects();
     void destroyAll();
     uint64_t completedValue(QueueKind queue);
-    // A signalled all value that completes ticket `allValue` (0 = none needed), submitting the open batch if it holds
-    // the ticket. Waits use it rather than the ticket itself: a batch only signals its last ticket, and waiting for a
-    // value between two signals, although valid, trips the validation layer. For completed tickets it is a newer
-    // completed signal, and still has to be waited on: the wait is what makes the work's writes visible.
+    // A signalled all value that completes ticket `allValue` (0 = none needed), submitting the open batches if the all
+    // batch holds the ticket. Waits use it rather than the ticket itself: a batch only signals its last ticket, and
+    // waiting for a value between two signals, although valid, trips the validation layer. For completed tickets it is
+    // the newest signal known to have completed, and still has to be waited on: the wait is what makes the work's
+    // writes visible.
     uint64_t submittedValue(uint64_t allValue);
+    // Waits on the host, submitting the open batch that signals `value` first.
     void waitValue(QueueKind queue, uint64_t value);
     vk::CommandBuffer beginCommands(QueueKind queue);
     // Ends and submits the command buffer. It waits on the other queue's timeline for waitValue (0 = no wait), which
@@ -209,10 +222,18 @@ private:
     // waited and signalled in the same submission, all queue only.
     uint64_t submitCommands(QueueKind queue, vk::CommandBuffer commandBuffer, uint64_t waitValue,
                             const std::vector<vk::Semaphore> &binaryWaits = {}, vk::Semaphore binarySignal = {});
-    // The open batch's command buffer, begun if needed.
+    // The open all batch's command buffer, begun if needed.
     vk::CommandBuffer batchCommands();
-    // Submits the open batch, if any. A present signal forces a submission even for an empty batch.
-    void flushBatch(vk::Semaphore binarySignal = {});
+    // The open transfer batch's command buffer, begun if needed. The batch also waits for all value `waitAll` (from
+    // submittedValue, 0 = none). What is recorded into it is done at transfer value m_transferValue + 1.
+    vk::CommandBuffer transferCommands(uint64_t waitAll);
+    // Submits the open transfer batch, if any. If the submission fails its value, already handed out, is signalled
+    // from the host so nothing waits for it forever, and the uploads it held are lost. Calls recorded after an image
+    // upload in it still transition the image from TransferDstOptimal, which it never reached.
+    void flushTransferBatch();
+    // Submits the open transfer batch, then the open all batch, which may wait for it. A present signal forces an all
+    // queue submission even for an empty all batch.
+    void flushBatches(vk::Semaphore binarySignal = {});
     void deferDestroy(uint64_t allValue, uint64_t transferValue, std::function<void()> destroy);
     void collectGarbage();
     // Diagnostic only, both no-ops when VK_EXT_debug_utils isn't available or name/label is null. Visible in graphics
@@ -240,8 +261,9 @@ private:
     // Makes m_readback at least `size` bytes (size <= READBACK_MAX_SIZE). Downloads wait for their copy, so it is
     // always idle between them.
     void reserveReadback(uint64_t size);
-    // Offset of `size` free bytes in the ring, waiting for the oldest regions when it is full. The caller adds the
-    // region once it knows the timeline value of the submission reading it.
+    // Offset of `size` free bytes in the ring, waiting for the oldest regions when it is full (submitting the open
+    // batch reading them first). The caller adds the region once it knows the timeline value of the submission reading
+    // it.
     uint64_t allocateRing(Ring &ring, uint64_t size, uint64_t alignment);
     Ring &uploadRing(); // m_uploadRing, created on first use
     Buffer &getBuffer(uint64_t buffer);
@@ -284,8 +306,9 @@ public:
     void uploadImage(uint64_t image, const void* data, uint64_t size);
     void downloadImage(uint64_t image, void* data, uint64_t size);
 
-    uint64_t call(const ProgramCall &call);
+    uint64_t record(const ProgramCall &call);
     void flush();
+    uint64_t call(const ProgramCall &call);
     bool isComplete(uint64_t ticket);
     void wait(uint64_t ticket);
     void waitIdle();

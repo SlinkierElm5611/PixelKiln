@@ -212,8 +212,8 @@ TEST(texture_reupload_while_sampled)
     CHECK_EQ(wrongB, 0);
 }
 
-// Calls may wait in a batch while the GPU is busy. Polling isComplete alone must get them submitted and finished,
-// and flush() submits them without waiting.
+// Recorded calls wait in the open batch until something submits them. Polling isComplete alone must get them
+// submitted and finished, and flush() submits them without waiting.
 TEST(batched_calls_complete_when_polled)
 {
     PixelKiln kiln;
@@ -229,7 +229,7 @@ TEST(batched_calls_complete_when_polled)
             call.type = PROGRAM_TYPE_COMPUTE;
             call.program = program;
             call.bindings = {{.data = params, .size = sizeof(params)}, {.resource = output}};
-            ticket = kiln.call(call);
+            ticket = kiln.record(call);
         }
         return ticket;
     };
@@ -250,7 +250,8 @@ TEST(batched_calls_complete_when_polled)
 }
 
 // A frame loop whose render target is replaced mid-stream (like a window resize), with the old target and a program
-// destroyed while calls using them may still be batched.
+// destroyed while recorded calls using them are still in the open batch (most frames aren't flushed, the final download
+// submits them).
 TEST(destroy_while_batched)
 {
     PixelKiln kiln;
@@ -284,9 +285,12 @@ TEST(destroy_while_batched)
         call.vertexBuffers = {triangle};
         call.vertexCount = 3;
         for (int i = 0; i < 20; i++) {
-            kiln.call(call);
+            kiln.record(call);
         }
         kiln.unloadProgram(draw);
+        if (frame % 16 == 15) {
+            kiln.flush();
+        }
     }
     std::vector<uint8_t> pixels = downloadPixels(kiln, target, size, size);
     const uint32_t red = uint32_t(39.0f / 40.0f * 255.0f + 0.5f); // the last frame's color

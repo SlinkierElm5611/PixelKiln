@@ -53,12 +53,16 @@ void PixelKiln::downloadImage(uint64_t image, void* data, uint64_t size) {
     m_impl->downloadImage(image, data, size);
 }
 
-uint64_t PixelKiln::call(const ProgramCall &call) {
-    return m_impl->call(call);
+uint64_t PixelKiln::record(const ProgramCall &call) {
+    return m_impl->record(call);
 }
 
 void PixelKiln::flush() {
     m_impl->flush();
+}
+
+uint64_t PixelKiln::call(const ProgramCall &call) {
+    return m_impl->call(call);
 }
 
 bool PixelKiln::isComplete(uint64_t ticket) {
