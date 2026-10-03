@@ -4,6 +4,7 @@
 
 // Misuse throws std::invalid_argument before any GPU work is recorded, and the kiln keeps working afterwards.
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -25,6 +26,9 @@ static const uint32_t readbackSpirv[] =
 ;
 static const uint32_t pushConstantSpirv[] =
 #include "pushConstant.comp.h"
+;
+static const uint32_t uintValueFragSpirv[] =
+#include "uintValue.frag.h"
 ;
 
 TEST(errors_resources)
@@ -106,6 +110,25 @@ TEST(errors_programs)
     program.cullMode = static_cast<CullMode>(42);
     CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
     program.cullMode = CULL_MODE_BACK;
+    // The rest of the draw state too, also where it's unused: no depth target, blending off.
+    program.frontFace = static_cast<FrontFace>(42);
+    CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
+    program.frontFace = FRONT_FACE_CLOCKWISE;
+    program.depthCompare = static_cast<CompareOp>(42);
+    CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
+    program.depthCompare = COMPARE_OP_GREATER;
+    program.blendEquation.srcColor = static_cast<BlendFactor>(99);
+    CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
+    program.blendEquation.srcColor = BLEND_FACTOR_ONE;
+    program.blendEquation.alphaOp = static_cast<BlendOp>(9);
+    CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
+    program.blendEquation.alphaOp = BLEND_OP_MAX;
+    program.colorWriteMask = 1u << 4;
+    CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
+    program.colorWriteMask = COLOR_COMPONENT_R;
+    program.depthBias.constant = NAN;
+    CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
+    program.depthBias.constant = -1.0f;
     program.pushConstantSize = UINT32_MAX;
     CHECK_THROWS_INVALID(kiln.loadRasterDrawProgram(program));
     program.pushConstantSize = 0;
@@ -241,6 +264,150 @@ TEST(errors_raster_calls)
     CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawIndirectBuffer = 12345; })));
 
     // Still works.
+    kiln.call(call);
+    std::vector<uint8_t> pixels = downloadPixels(kiln, color, 16, 16);
+    CHECK_EQ(pixelAt(pixels, 16, 8, 8), packRgba(255, 255, 255, 255));
+}
+
+// Invalid draw state, viewports and scissors, checked also where the program doesn't use them.
+TEST(errors_draw_state)
+{
+    PixelKiln kiln;
+    RasterDrawProgram program{};
+    program.vertexShader = shaderFrom(positionVertSpirv);
+    program.fragmentShader = shaderFrom(solidFragSpirv);
+    program.uniformBindings = {UNIFORM_BINDING_TYPE_BUFFER};
+    program.vertexLayout.buffers = {{16}};
+    program.vertexLayout.attributes = {{0, 0, VERTEX_FORMAT_FLOAT4, 0}};
+    program.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+    program.depthFormat = IMAGE_FORMAT_D32_FLOAT;
+    uint64_t draw = kiln.loadRasterDrawProgram(program);
+    program.depthFormat = IMAGE_FORMAT_UNDEFINED;
+    uint64_t depthless = kiln.loadRasterDrawProgram(program);
+
+    const float positions[] = {-1.0f, -1.0f, 0.5f, 1.0f, 3.0f, -1.0f, 0.5f, 1.0f, -1.0f, 3.0f, 0.5f, 1.0f};
+    uint64_t triangle = kiln.createBuffer(sizeof(positions));
+    kiln.uploadBuffer(triangle, positions, sizeof(positions));
+    uint64_t color = kiln.createImage({16, 16, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_COLOR_TARGET});
+    uint64_t depth = kiln.createImage({16, 16, IMAGE_FORMAT_D32_FLOAT, IMAGE_USAGE_DEPTH_TARGET});
+
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    ProgramCall call{};
+    call.type = PROGRAM_TYPE_RASTER_DRAW;
+    call.program = draw;
+    call.bindings = {{.data = white, .size = sizeof(white)}};
+    call.colorTargets = {{color}};
+    call.depthTarget = {depth};
+    call.vertexBuffers = {triangle};
+    call.vertexCount = 3;
+
+    auto broken = [&](auto change) {
+        ProgramCall copy = call;
+        change(copy);
+        return copy;
+    };
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.drawState.topology = static_cast<PrimitiveTopology>(42);
+    })));
+    // A triangle program can't draw lines or points.
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawState.topology = PRIMITIVE_TOPOLOGY_LINE_LIST; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawState.topology = PRIMITIVE_TOPOLOGY_POINT_LIST; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawState.cullMode = static_cast<CullMode>(42); })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawState.frontFace = static_cast<FrontFace>(42); })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.drawState.depthCompare = static_cast<CompareOp>(42);
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.drawState.blendEquation = BlendEquation{.srcColor = static_cast<BlendFactor>(99)};
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.drawState.blendEquation = BlendEquation{.colorOp = static_cast<BlendOp>(9)};
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { // blending off
+        c.drawState.blendEnable = false;
+        c.drawState.blendEquation = BlendEquation{.alphaOp = static_cast<BlendOp>(9)};
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawState.colorWriteMask = 1u << 4; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.drawState.depthBias = DepthBias{.constant = NAN}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.drawState.depthBias = DepthBias{.slope = INFINITY};
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.viewport = Viewport{0.0f, 0.0f, 0.0f, 16.0f}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.viewport = Viewport{0.0f, 0.0f, -16.0f, 16.0f}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.viewport = Viewport{0.0f, 0.0f, 1e9f, 16.0f}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.viewport = Viewport{0.0f, 0.0f, 16.0f, 0.0f}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.viewport = Viewport{1e9f, 0.0f, 16.0f, 16.0f}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.viewport = Viewport{NAN, 0.0f, 16.0f, 16.0f}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.viewport = Viewport{0.0f, 0.0f, 16.0f, 16.0f, -0.5f, 1.0f};
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) {
+        c.viewport = Viewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 2.0f};
+    })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.scissor = Scissor{8, 0, 16, 16}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.scissor = Scissor{0, 0, 17, 16}; })));
+    CHECK_THROWS_INVALID(kiln.call(broken([](ProgramCall &c) { c.scissor = Scissor{UINT32_MAX, 0, 2, 2}; })));
+
+    // Not errors: depth state for a program without a depth target is ignored, and compute calls ignore draw state.
+    ProgramCall noDepth = call;
+    noDepth.program = depthless;
+    noDepth.depthTarget = {};
+    noDepth.drawState.depthCompare = COMPARE_OP_NEVER;
+    noDepth.drawState.depthBias = DepthBias{.constant = 4.0f};
+    kiln.call(noDepth);
+    CHECK_EQ(pixelAt(downloadPixels(kiln, color, 16, 16), 16, 8, 8), packRgba(255, 255, 255, 255));
+    uint64_t store = kiln.loadComputeProgram({shaderFrom(storeSpirv),
+                                              {UNIFORM_BINDING_TYPE_BUFFER, UNIFORM_BINDING_TYPE_STORAGE_BUFFER}});
+    uint64_t output = kiln.createBuffer(16);
+    const uint32_t params[2] = {1, 42};
+    ProgramCall compute{};
+    compute.type = PROGRAM_TYPE_COMPUTE;
+    compute.program = store;
+    compute.bindings = {{.data = params, .size = sizeof(params)}, {.resource = output}};
+    compute.drawState.topology = static_cast<PrimitiveTopology>(42);
+    compute.viewport = Viewport{};
+    kiln.call(compute);
+    CHECK_EQ(download<uint32_t>(kiln, output, 2)[1], 42u);
+
+    // Blending a format that can't be blended is rejected the same way at load and per call: R32_UINT blends on some
+    // drivers (KosmicKrisp) and not on others (MoltenVK).
+    RasterDrawProgram uintProgram{};
+    uintProgram.vertexShader = shaderFrom(positionVertSpirv);
+    uintProgram.fragmentShader = shaderFrom(uintValueFragSpirv);
+    uintProgram.uniformBindings = {UNIFORM_BINDING_TYPE_BUFFER};
+    uintProgram.vertexLayout.buffers = {{16}};
+    uintProgram.vertexLayout.attributes = {{0, 0, VERTEX_FORMAT_FLOAT4, 0}};
+    uintProgram.colorFormats = {IMAGE_FORMAT_R32_UINT};
+    uint64_t uintDraw = kiln.loadRasterDrawProgram(uintProgram);
+    uintProgram.blendEnable = true;
+    bool loadThrows = false;
+    try {
+        kiln.unloadProgram(kiln.loadRasterDrawProgram(uintProgram));
+    } catch (const std::invalid_argument &) {
+        loadThrows = true;
+    }
+    uint64_t uintTarget = kiln.createImage({16, 16, IMAGE_FORMAT_R32_UINT, IMAGE_USAGE_COLOR_TARGET});
+    const uint32_t value = 7;
+    ProgramCall uintCall{};
+    uintCall.type = PROGRAM_TYPE_RASTER_DRAW;
+    uintCall.program = uintDraw;
+    uintCall.bindings = {{.data = &value, .size = sizeof(value)}};
+    uintCall.colorTargets = {{uintTarget}};
+    uintCall.vertexBuffers = {triangle};
+    uintCall.vertexCount = 3;
+    uintCall.drawState.blendEnable = true;
+    bool callThrows = false;
+    try {
+        kiln.call(uintCall);
+    } catch (const std::invalid_argument &) {
+        callThrows = true;
+    }
+    CHECK_EQ(callThrows, loadThrows);
+
+    // Still works.
+    call.drawState.depthCompare = COMPARE_OP_ALWAYS;
+    call.viewport = Viewport{0.0f, 0.0f, 16.0f, 16.0f};
+    call.scissor = Scissor{0, 0, 16, 16};
     kiln.call(call);
     std::vector<uint8_t> pixels = downloadPixels(kiln, color, 16, 16);
     CHECK_EQ(pixelAt(pixels, 16, 8, 8), packRgba(255, 255, 255, 255));

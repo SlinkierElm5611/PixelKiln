@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -15,6 +16,41 @@ uint64_t PixelKilnImpl::call(const ProgramCall &call) {
     const uint64_t ticket = record(call);
     flush();
     return ticket;
+}
+
+vk::Viewport PixelKilnImpl::callViewport(const std::optional<Viewport> &viewport, vk::Extent2D extent) {
+    if (!viewport) {
+        return vk::Viewport(0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f);
+    }
+    const vk::PhysicalDeviceLimits &limits = m_physicalDeviceProperties.limits;
+    const Viewport &v = *viewport;
+    const float minBound = limits.viewportBoundsRange[0];
+    const float maxBound = limits.viewportBoundsRange[1];
+    // Written so that NaN fails every check.
+    if (!(v.width > 0.0f && v.width <= float(limits.maxViewportDimensions[0])) ||
+        !(v.height != 0.0f && std::fabs(v.height) <= float(limits.maxViewportDimensions[1]))) {
+        throw std::invalid_argument("PixelKiln: a viewport needs a positive width and a non-zero height, within this "
+                                    "device's maxViewportDimensions");
+    }
+    if (!(v.x >= minBound && v.x + v.width <= maxBound && v.y >= minBound && v.y <= maxBound &&
+          v.y + v.height >= minBound && v.y + v.height <= maxBound)) {
+        throw std::invalid_argument("PixelKiln: viewport reaches outside this device's viewportBoundsRange");
+    }
+    if (!(v.minDepth >= 0.0f && v.minDepth <= 1.0f && v.maxDepth >= 0.0f && v.maxDepth <= 1.0f)) {
+        throw std::invalid_argument("PixelKiln: viewport minDepth and maxDepth must be within 0..1");
+    }
+    return vk::Viewport(v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth);
+}
+
+vk::Rect2D PixelKilnImpl::callScissor(const std::optional<Scissor> &scissor, vk::Extent2D extent) {
+    if (!scissor) {
+        return vk::Rect2D({0, 0}, extent);
+    }
+    const Scissor &s = *scissor;
+    if (uint64_t(s.x) + s.width > extent.width || uint64_t(s.y) + s.height > extent.height) {
+        throw std::invalid_argument("PixelKiln: the scissor must lie within the targets");
+    }
+    return vk::Rect2D({static_cast<int32_t>(s.x), static_cast<int32_t>(s.y)}, {s.width, s.height});
 }
 
 uint64_t PixelKilnImpl::record(const ProgramCall &call) {
@@ -114,6 +150,9 @@ uint64_t PixelKilnImpl::record(const ProgramCall &call) {
     }
 
     vk::Extent2D extent{};
+    ResolvedDrawState draw;
+    vk::Viewport viewport;
+    vk::Rect2D scissor;
     if (program.type == PROGRAM_TYPE_RASTER_DRAW) {
         if (call.colorTargets.size() != program.colorFormats.size()) {
             throw std::invalid_argument("PixelKiln: a draw needs one color target per program color format");
@@ -173,6 +212,23 @@ uint64_t PixelKilnImpl::record(const ProgramCall &call) {
         if (call.drawIndirectBuffer) {
             usedBuffers.push_back(&getBuffer(call.drawIndirectBuffer));
         }
+        // Draw state: the call's DrawState over the program's, set after the pipeline is bound.
+        const DrawState &overrides = call.drawState;
+        const ResolvedDrawState &defaults = program.drawDefaults;
+        draw.topology = overrides.topology.value_or(defaults.topology);
+        draw.cullMode = overrides.cullMode.value_or(defaults.cullMode);
+        draw.frontFace = overrides.frontFace.value_or(defaults.frontFace);
+        draw.depthTest = overrides.depthTest.value_or(defaults.depthTest);
+        draw.depthWrite = overrides.depthWrite.value_or(defaults.depthWrite);
+        draw.depthCompare = overrides.depthCompare.value_or(defaults.depthCompare);
+        draw.depthBias = overrides.depthBias.value_or(defaults.depthBias);
+        draw.blendEnable = overrides.blendEnable.value_or(defaults.blendEnable);
+        draw.blendEquation = overrides.blendEquation.value_or(defaults.blendEquation);
+        draw.colorWriteMask = overrides.colorWriteMask.value_or(defaults.colorWriteMask);
+        draw.alphaToCoverage = overrides.alphaToCoverage.value_or(defaults.alphaToCoverage);
+        checkDrawState(draw, program);
+        viewport = callViewport(call.viewport, extent);
+        scissor = callScissor(call.scissor, extent);
     } else {
         if (call.dispatchIndirectBuffer) {
             usedBuffers.push_back(&getBuffer(call.dispatchIndirectBuffer));
@@ -182,6 +238,11 @@ uint64_t PixelKilnImpl::record(const ProgramCall &call) {
             throw std::invalid_argument("PixelKiln: group count exceeds this device's maxComputeWorkGroupCount");
         }
     }
+
+    // A raster call with pipeline state its program hasn't drawn with yet compiles a pipeline for it, the last check:
+    // if that fails nothing is allocated, recorded or kept.
+    const vk::Pipeline pipeline = program.type == PROGRAM_TYPE_RASTER_DRAW ? rasterPipeline(program, draw)
+                                                                           : program.pipeline;
 
     // Step 1: the uniform data goes straight into the ring the GPU reads it from.
     uint64_t uniformBase = 0;
@@ -310,7 +371,7 @@ uint64_t PixelKilnImpl::record(const ProgramCall &call) {
     commandBuffer.pipelineBarrier2(dependency);
 
     if (program.type == PROGRAM_TYPE_COMPUTE) {
-        commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, program.pipeline);
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
         bindDescriptors(commandBuffer, vk::PipelineBindPoint::eCompute);
         if (program.pushConstantSize > 0) {
             commandBuffer.pushConstants(program.pipelineLayout, program.pushConstantStages, 0,
@@ -360,9 +421,8 @@ uint64_t PixelKilnImpl::record(const ProgramCall &call) {
         renderingInfo.pDepthAttachment = hasDepth ? &depthAttachment : nullptr;
         commandBuffer.beginRendering(renderingInfo);
 
-        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, program.pipeline);
-        commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, float(extent.width), float(extent.height), 0.0f, 1.0f));
-        commandBuffer.setScissor(0, vk::Rect2D({0, 0}, extent));
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        recordDrawState(commandBuffer, program, draw, viewport, scissor, call.blendConstant);
         bindDescriptors(commandBuffer, vk::PipelineBindPoint::eGraphics);
         if (program.pushConstantSize > 0) {
             commandBuffer.pushConstants(program.pipelineLayout, program.pushConstantStages, 0,

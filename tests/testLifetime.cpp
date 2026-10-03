@@ -14,6 +14,12 @@
 static const uint32_t storeSpirv[] =
 #include "store.comp.h"
 ;
+static const uint32_t positionVertSpirv[] =
+#include "position.vert.h"
+;
+static const uint32_t solidFragSpirv[] =
+#include "solid.frag.h"
+;
 
 static uint64_t loadStore(PixelKiln &kiln)
 {
@@ -102,4 +108,73 @@ TEST(destructor_with_work_in_flight)
     kiln.uploadBuffer(output, data.data(), 4096);
     kiln.createImage({32, 32, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_SAMPLED | IMAGE_USAGE_STORAGE});
     kiln.createBuffer(256);
+}
+
+static uint64_t loadSolidDraw(PixelKiln &kiln)
+{
+    RasterDrawProgram program{};
+    program.vertexShader = shaderFrom(positionVertSpirv);
+    program.fragmentShader = shaderFrom(solidFragSpirv);
+    program.uniformBindings = {UNIFORM_BINDING_TYPE_BUFFER};
+    program.vertexLayout.buffers = {{4 * sizeof(float)}};
+    program.vertexLayout.attributes = {{0, 0, VERTEX_FORMAT_FLOAT4, 0}};
+    program.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+    return kiln.loadRasterDrawProgram(program);
+}
+
+// Programs unloaded while recorded calls still use the pipelines built for their draw states, and a kiln destroyed
+// with such calls recorded: the pipelines live until the GPU is done with them.
+TEST(destroy_program_variants_while_in_flight)
+{
+    const float positions[] = {-1.0f, -1.0f, 0.5f, 1.0f, 3.0f, -1.0f, 0.5f, 1.0f, -1.0f, 3.0f, 0.5f, 1.0f};
+    const float color[4] = {0.25f, 0.5f, 0.75f, 0.5f};
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    // The program's own pipeline and three others.
+    const DrawState states[] = {
+        {},
+        {.blendEnable = true, .blendEquation = BLEND_EQUATION_ADDITIVE},
+        {.blendEnable = true, .blendEquation = BlendEquation{BLEND_FACTOR_ONE, BLEND_FACTOR_ONE, BLEND_OP_MIN,
+                                                             BLEND_FACTOR_ONE, BLEND_FACTOR_ONE, BLEND_OP_MIN}},
+        {.colorWriteMask = COLOR_COMPONENT_R},
+    };
+    auto drawCall = [&](uint64_t program, uint64_t target, uint64_t triangle, const float (&rgba)[4]) {
+        ProgramCall call{};
+        call.type = PROGRAM_TYPE_RASTER_DRAW;
+        call.program = program;
+        call.bindings = {{.data = rgba, .size = sizeof(rgba)}};
+        call.colorTargets = {{target, false}};
+        call.vertexBuffers = {triangle};
+        call.vertexCount = 3;
+        return call;
+    };
+    {
+        PixelKiln kiln;
+        uint64_t triangle = kiln.createBuffer(sizeof(positions));
+        kiln.uploadBuffer(triangle, positions, sizeof(positions));
+        uint64_t target = kiln.createImage({16, 16, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_COLOR_TARGET});
+        for (int round = 0; round < 20; round++) {
+            uint64_t program = loadSolidDraw(kiln);
+            for (int i = 0; i < 12; i++) {
+                ProgramCall call = drawCall(program, target, triangle, color);
+                call.drawState = states[i % 4];
+                kiln.record(call);
+            }
+            kiln.unloadProgram(program);
+        }
+        kiln.flush();
+        ProgramCall last = drawCall(loadSolidDraw(kiln), target, triangle, white);
+        last.colorTargets[0].clear = true;
+        kiln.call(last);
+        CHECK_EQ(pixelAt(downloadPixels(kiln, target, 16, 16), 16, 8, 8), packRgba(255, 255, 255, 255));
+    }
+    PixelKiln kiln;
+    uint64_t triangle = kiln.createBuffer(sizeof(positions));
+    kiln.uploadBuffer(triangle, positions, sizeof(positions));
+    uint64_t target = kiln.createImage({16, 16, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_COLOR_TARGET});
+    uint64_t program = loadSolidDraw(kiln);
+    for (const DrawState &state : states) {
+        ProgramCall call = drawCall(program, target, triangle, color);
+        call.drawState = state;
+        kiln.record(call);
+    }
 }

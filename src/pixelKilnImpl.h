@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -57,9 +59,28 @@ private:
         uint64_t lastTransferUse = 0;
         uint64_t swapchain = 0; // owning swapchain for swapchain images (image and memory not owned), 0 otherwise
     };
+    // A raster draw's draw state with every field set: a program's (its RasterDrawProgram fields), or a call's
+    // DrawState applied over it. Same fields and defaults as RasterDrawProgram's.
+    struct ResolvedDrawState {
+        PrimitiveTopology topology = PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        CullMode cullMode = CULL_MODE_NONE;
+        FrontFace frontFace = FRONT_FACE_COUNTER_CLOCKWISE;
+        bool depthTest = true;
+        bool depthWrite = true;
+        CompareOp depthCompare = COMPARE_OP_LESS;
+        DepthBias depthBias{};
+        bool blendEnable = false;
+        BlendEquation blendEquation{};
+        ColorComponentFlags colorWriteMask = COLOR_COMPONENT_ALL;
+        bool alphaToCoverage = false;
+    };
+    struct PipelineVariant {
+        uint32_t key; // pipelineKey() of the draw state it was built for
+        vk::Pipeline pipeline;
+    };
     struct Program {
         ProgramType type = PROGRAM_TYPE_COMPUTE;
-        vk::Pipeline pipeline;
+        vk::Pipeline pipeline; // raster programs: built at load for their own draw state (drawDefaults)
         vk::PipelineLayout pipelineLayout;
         vk::DescriptorSetLayout setLayout;
         bool pushDescriptors = false; // descriptors are pushed into the command buffer instead of allocated
@@ -71,6 +92,17 @@ private:
         uint32_t samples = 1;
         uint32_t vertexBufferCount = 0;
         uint64_t lastAllUse = 0;
+        // PROGRAM_TYPE_RASTER_DRAW only: the default draw state of its calls, and what building another pipeline for
+        // a call's draw state needs.
+        ResolvedDrawState drawDefaults;
+        bool blendable = true; // every color format supports blending on this device
+        vk::ShaderModule vertexModule;
+        vk::ShaderModule fragmentModule;
+        std::vector<vk::VertexInputBindingDescription> vertexBindings;
+        std::vector<vk::VertexInputAttributeDescription> vertexAttributes;
+        std::string debugName; // also given to its other pipelines, empty for none
+        uint32_t baseKey = 0; // pipelineKey() of `pipeline`
+        std::vector<PipelineVariant> variants; // built by record() for calls with other keys
     };
     struct StagingBuffer {
         vk::Buffer buffer;
@@ -157,6 +189,7 @@ private:
     vk::SampleCountFlags m_integerColorSampleCounts; // framebufferIntegerColorSampleCounts
     vk::Device m_device;
     VmaAllocator m_allocator = nullptr;
+    bool m_depthBiasClamp = false; // depthBiasClamp feature enabled
 
     uint32_t m_allFamily = 0;
     uint32_t m_transferFamily = 0;
@@ -289,6 +322,28 @@ private:
     vk::DescriptorSetLayout createSetLayout(const UniformBindings &bindings, vk::ShaderStageFlags stages,
                                             bool &pushDescriptors);
     vk::ShaderModule createShaderModule(const Shader &shader);
+    // Destroys every Vulkan object of the program, once the GPU is done with it.
+    static void destroyProgramObjects(vk::Device device, const Program &program);
+    // What of a draw state is compiled into a pipeline, packed exactly. Normalized so that states drawing the same share
+    // a pipeline: without color targets only alpha to coverage counts, MIN and MAX ignore their factors. `state` is
+    // checked.
+    static uint32_t pipelineKey(const ResolvedDrawState &state, bool hasColor);
+    // Throws std::invalid_argument unless `state` can be drawn with by the (raster) program, whose drawDefaults, formats
+    // and blendable are set. Every field is checked, also those the program ignores (e.g. depth without a depth target).
+    void checkDrawState(const ResolvedDrawState &state, const Program &program);
+    // A graphics pipeline for the program with the pipeline state of `state` (checked) compiled in.
+    vk::Pipeline createRasterPipeline(const Program &program, const ResolvedDrawState &state);
+    // The program's pipeline for `state` (checked): the one built at load, one built for an earlier call, or a new one.
+    vk::Pipeline rasterPipeline(Program &program, const ResolvedDrawState &state);
+    // Sets every dynamic state of the program's pipelines (see RASTER_DYNAMIC_STATES), right after binding one.
+    void recordDrawState(vk::CommandBuffer commandBuffer, const Program &program, const ResolvedDrawState &state,
+                         const vk::Viewport &viewport, const vk::Rect2D &scissor, const float blendConstant[4]);
+
+    // pixelKilnImplCall.cpp
+    // A call's viewport and scissor on targets of size `extent`, the whole target when unset. Throw
+    // std::invalid_argument for invalid ones.
+    vk::Viewport callViewport(const std::optional<Viewport> &viewport, vk::Extent2D extent);
+    vk::Rect2D callScissor(const std::optional<Scissor> &scissor, vk::Extent2D extent);
 
 public:
     uint64_t loadComputeProgram(const ComputeProgram &program, const char* debugName = nullptr);

@@ -9,7 +9,11 @@
 
 #include <vulkan/vulkan.hpp>
 
+#include "blendEquation.h"
+#include "colorComponent.h"
+#include "compareOp.h"
 #include "cullMode.h"
+#include "frontFace.h"
 #include "imageFormat.h"
 #include "indexType.h"
 #include "primitiveTopology.h"
@@ -121,6 +125,20 @@ inline vk::PrimitiveTopology toVkTopology(PrimitiveTopology topology)
     }
 }
 
+// The kinds of primitives vkCmdSetPrimitiveTopology can't switch between (dynamicPrimitiveTopologyUnrestricted isn't
+// assumed): 0 points, 1 lines, 2 triangles.
+inline int topologyClass(PrimitiveTopology topology)
+{
+    switch (topology) {
+        case PRIMITIVE_TOPOLOGY_POINT_LIST: return 0;
+        case PRIMITIVE_TOPOLOGY_LINE_LIST:
+        case PRIMITIVE_TOPOLOGY_LINE_STRIP: return 1;
+        case PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+        case PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return 2;
+        default: throw std::invalid_argument("PixelKiln: invalid PrimitiveTopology");
+    }
+}
+
 inline vk::CullModeFlags toVkCullMode(CullMode cullMode)
 {
     switch (cullMode) {
@@ -129,6 +147,77 @@ inline vk::CullModeFlags toVkCullMode(CullMode cullMode)
         case CULL_MODE_FRONT: return vk::CullModeFlagBits::eFront;
         default: throw std::invalid_argument("PixelKiln: invalid CullMode");
     }
+}
+
+inline vk::FrontFace toVkFrontFace(FrontFace frontFace)
+{
+    switch (frontFace) {
+        case FRONT_FACE_COUNTER_CLOCKWISE: return vk::FrontFace::eCounterClockwise;
+        case FRONT_FACE_CLOCKWISE: return vk::FrontFace::eClockwise;
+        default: throw std::invalid_argument("PixelKiln: invalid FrontFace");
+    }
+}
+
+inline vk::CompareOp toVkCompareOp(CompareOp op)
+{
+    switch (op) {
+        case COMPARE_OP_NEVER: return vk::CompareOp::eNever;
+        case COMPARE_OP_LESS: return vk::CompareOp::eLess;
+        case COMPARE_OP_EQUAL: return vk::CompareOp::eEqual;
+        case COMPARE_OP_LESS_OR_EQUAL: return vk::CompareOp::eLessOrEqual;
+        case COMPARE_OP_GREATER: return vk::CompareOp::eGreater;
+        case COMPARE_OP_NOT_EQUAL: return vk::CompareOp::eNotEqual;
+        case COMPARE_OP_GREATER_OR_EQUAL: return vk::CompareOp::eGreaterOrEqual;
+        case COMPARE_OP_ALWAYS: return vk::CompareOp::eAlways;
+        default: throw std::invalid_argument("PixelKiln: invalid CompareOp");
+    }
+}
+
+inline vk::BlendFactor toVkBlendFactor(BlendFactor factor)
+{
+    switch (factor) {
+        case BLEND_FACTOR_ZERO: return vk::BlendFactor::eZero;
+        case BLEND_FACTOR_ONE: return vk::BlendFactor::eOne;
+        case BLEND_FACTOR_SRC_COLOR: return vk::BlendFactor::eSrcColor;
+        case BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return vk::BlendFactor::eOneMinusSrcColor;
+        case BLEND_FACTOR_DST_COLOR: return vk::BlendFactor::eDstColor;
+        case BLEND_FACTOR_ONE_MINUS_DST_COLOR: return vk::BlendFactor::eOneMinusDstColor;
+        case BLEND_FACTOR_SRC_ALPHA: return vk::BlendFactor::eSrcAlpha;
+        case BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return vk::BlendFactor::eOneMinusSrcAlpha;
+        case BLEND_FACTOR_DST_ALPHA: return vk::BlendFactor::eDstAlpha;
+        case BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return vk::BlendFactor::eOneMinusDstAlpha;
+        // The constant's alpha scales alpha and its rgb the color: CONSTANT_COLOR does both.
+        case BLEND_FACTOR_CONSTANT: return vk::BlendFactor::eConstantColor;
+        case BLEND_FACTOR_ONE_MINUS_CONSTANT: return vk::BlendFactor::eOneMinusConstantColor;
+        case BLEND_FACTOR_SRC_ALPHA_SATURATE: return vk::BlendFactor::eSrcAlphaSaturate;
+        default: throw std::invalid_argument("PixelKiln: invalid BlendFactor");
+    }
+}
+
+inline vk::BlendOp toVkBlendOp(BlendOp op)
+{
+    switch (op) {
+        case BLEND_OP_ADD: return vk::BlendOp::eAdd;
+        case BLEND_OP_SUBTRACT: return vk::BlendOp::eSubtract;
+        case BLEND_OP_REVERSE_SUBTRACT: return vk::BlendOp::eReverseSubtract;
+        case BLEND_OP_MIN: return vk::BlendOp::eMin;
+        case BLEND_OP_MAX: return vk::BlendOp::eMax;
+        default: throw std::invalid_argument("PixelKiln: invalid BlendOp");
+    }
+}
+
+// COLOR_COMPONENT_* are VkColorComponentFlagBits' own values.
+static_assert(uint32_t(COLOR_COMPONENT_R) == uint32_t(VK_COLOR_COMPONENT_R_BIT) &&
+              uint32_t(COLOR_COMPONENT_G) == uint32_t(VK_COLOR_COMPONENT_G_BIT) &&
+              uint32_t(COLOR_COMPONENT_B) == uint32_t(VK_COLOR_COMPONENT_B_BIT) &&
+              uint32_t(COLOR_COMPONENT_A) == uint32_t(VK_COLOR_COMPONENT_A_BIT));
+
+inline vk::ColorComponentFlags toVkColorComponents(ColorComponentFlags mask)
+{
+    if (mask & ~static_cast<uint32_t>(COLOR_COMPONENT_ALL)) {
+        throw std::invalid_argument("PixelKiln: invalid ColorComponentFlags");
+    }
+    return vk::ColorComponentFlags(mask);
 }
 
 inline vk::DescriptorType toVkDescriptorType(UniformBindingType type)

@@ -61,6 +61,9 @@ public:
     // device's minUniformBufferOffsetAlignment (up to 256 bytes). When it is full, record() waits for the oldest calls
     // in it; if they are still recorded, it submits everything recorded and waits for all of it (the GPU had nothing
     // to run while it was recorded). flush() before the recorded uniform data adds up to 4 MiB to avoid that.
+    // A raster call whose pipeline state (the DrawState fields marked (pipeline)) differs from every combination its
+    // program has drawn with first compiles a pipeline for it, which can take milliseconds; later calls reuse it until
+    // the program is unloaded. If compiling fails (out of memory), record() throws and nothing is recorded.
     uint64_t record(const ProgramCall &call);
     // Submits everything recorded and not submitted yet: the uploads as one transfer queue submission, then the calls
     // as one all queue submission, which waits for all of the uploads if any call uses an uploaded resource. Recorded

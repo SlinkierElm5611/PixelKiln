@@ -5,11 +5,15 @@
 #ifndef PIXELKILN_PROGRAMCALL_H
 #define PIXELKILN_PROGRAMCALL_H
 #include <cstdint>
+#include <optional>
 #include <vector>
 
+#include "drawState.h"
 #include "indexType.h"
 #include "programType.h"
 #include "samplerDesc.h"
+#include "scissor.h"
+#include "viewport.h"
 
 struct CallBinding {
     const void* data = nullptr; // BUFFER: uniform bytes, copied during record()/call(), may be freed right after
@@ -94,6 +98,12 @@ struct ProgramCall {
     // instanceCount: a DrawIndirectCommand when indexType == INDEX_TYPE_NONE, a DrawIndexedIndirectCommand otherwise.
     uint64_t drawIndirectBuffer = 0;
     uint64_t drawIndirectOffset = 0;
+    // This call's changes to the program's draw state (depth test, blending, culling...), see DrawState. Left default,
+    // the call draws exactly as its program was loaded.
+    DrawState drawState{};
+    std::optional<Viewport> viewport = std::nullopt; // unset: the whole target, depth 0..1
+    std::optional<Scissor> scissor = std::nullopt; // unset: the whole target
+    float blendConstant[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // RGBA of BLEND_FACTOR_CONSTANT / ONE_MINUS_CONSTANT
 };
 
 #endif //PIXELKILN_PROGRAMCALL_H

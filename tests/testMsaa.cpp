@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <vector>
 
 #include "testFramework.h"
@@ -272,6 +273,50 @@ TEST(msaa_alpha_to_coverage)
     CHECK(average(1.0f) == 255.0);
     const double half = average(0.5f); // how coverage is dithered is up to the implementation
     CHECK(half > 64.0 && half < 192.0);
+}
+
+// Alpha to coverage per call: a program without it turns it on for one call, a program with it turns it off, and
+// calls that leave it unset get their program's.
+TEST(msaa_alpha_to_coverage_per_call)
+{
+    PixelKiln kiln;
+    const uint32_t samples = msaaSamples(kiln, IMAGE_FORMAT_RGBA8_UNORM);
+    if (!samples) {
+        return;
+    }
+    RasterDrawProgram program = edgeProgram(samples);
+    program.vertexShader = shaderFrom(backgroundVertSpirv);
+    program.vertexLayout = {};
+    uint64_t plain = kiln.loadRasterDrawProgram(program);
+    program.alphaToCoverage = true;
+    uint64_t covering = kiln.loadRasterDrawProgram(program);
+    uint64_t color = kiln.createImage({SIZE, SIZE, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_COLOR_TARGET, samples});
+    uint64_t resolved = kiln.createImage({SIZE, SIZE, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_COLOR_TARGET});
+
+    // Average red over the resolved image for a full screen white fragment with alpha 0.5, over black.
+    auto average = [&](uint64_t draw, std::optional<bool> alphaToCoverage) {
+        const float white[4] = {1.0f, 1.0f, 1.0f, 0.5f};
+        ProgramCall call{};
+        call.type = PROGRAM_TYPE_RASTER_DRAW;
+        call.program = draw;
+        call.bindings = {{.data = white, .size = sizeof(white)}};
+        call.colorTargets = {{.image = color, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}, .resolveImage = resolved,
+                              .store = false}};
+        call.vertexCount = 3;
+        call.drawState.alphaToCoverage = alphaToCoverage;
+        kiln.call(call);
+        uint64_t sum = 0;
+        for (uint32_t red : reds(kiln, resolved)) {
+            sum += red;
+        }
+        return double(sum) / double(SIZE * SIZE);
+    };
+    const double turnedOn = average(plain, true);
+    CHECK(turnedOn > 64.0 && turnedOn < 192.0);
+    CHECK(average(plain, std::nullopt) == 255.0);
+    CHECK(average(covering, false) == 255.0);
+    const double programs = average(covering, std::nullopt);
+    CHECK(programs > 64.0 && programs < 192.0);
 }
 
 // Integer samples can't be averaged: an integer target resolves to one of its samples, never to a blend.

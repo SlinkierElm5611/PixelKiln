@@ -18,6 +18,8 @@ endif()
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 
 add_library(PixelKiln STATIC ${SOURCES})
+# The public headers use std::optional and inline variables: code including them needs C++17 or newer.
+target_compile_features(PixelKiln PUBLIC cxx_std_17)
 
 # Only include/ is public, Vulkan never reaches users of the library.
 target_include_directories(PixelKiln PUBLIC include PRIVATE src)

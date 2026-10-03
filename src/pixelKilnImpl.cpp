@@ -261,9 +261,13 @@ void PixelKilnImpl::createDevice() {
     vk::PhysicalDeviceVulkan12Features features12{};
     features12.timelineSemaphore = VK_TRUE;
     features12.pNext = &features13;
-    // Only needed for a non-zero firstInstance in an indirect draw command; harmless (and usually available) otherwise.
+    const vk::PhysicalDeviceFeatures supportedFeatures = m_physicalDevice.getFeatures();
     vk::PhysicalDeviceFeatures enabledFeatures{};
-    enabledFeatures.drawIndirectFirstInstance = m_physicalDevice.getFeatures().drawIndirectFirstInstance;
+    // Only needed for a non-zero firstInstance in an indirect draw command; harmless (and usually available) otherwise.
+    enabledFeatures.drawIndirectFirstInstance = supportedFeatures.drawIndirectFirstInstance;
+    // Only needed for a non-zero DepthBias::clamp, which is rejected without it.
+    enabledFeatures.depthBiasClamp = supportedFeatures.depthBiasClamp;
+    m_depthBiasClamp = supportedFeatures.depthBiasClamp;
 
     vk::DeviceCreateInfo deviceCreateInfo{};
     deviceCreateInfo.pNext = &features12;
@@ -582,9 +586,7 @@ void PixelKilnImpl::destroyAll() {
         }
         m_pendingDestroys.clear();
         for (auto& [handle, program] : m_programs) {
-            m_device.destroyPipeline(program.pipeline);
-            m_device.destroyPipelineLayout(program.pipelineLayout);
-            m_device.destroyDescriptorSetLayout(program.setLayout);
+            destroyProgramObjects(m_device, program);
         }
         m_programs.clear();
         for (auto& [handle, buffer] : m_buffers) {

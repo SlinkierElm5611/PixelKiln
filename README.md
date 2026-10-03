@@ -12,10 +12,14 @@ sub-allocated with the [Vulkan Memory Allocator](https://github.com/GPUOpen-Libr
 git submodule update --init
 ```
 
+The public headers need C++17 or newer; CMake adds it to every target linking PixelKiln. Struct sizes change between
+versions, so code using PixelKiln is rebuilt when it is upgraded.
+
 ## GPU programs
 
-Programs are created once with `loadComputeProgram` or `loadRasterDrawProgram`, which build the pipelines. A program
-declares its `UniformBindings`: entry `i` is binding `i` of descriptor set 0 in the shader.
+Programs are created once with `loadComputeProgram` or `loadRasterDrawProgram`, which build the pipelines (a raster
+program can build more later, for calls that change its blending, see [Draw state](#draw-state)). A program declares its
+`UniformBindings`: entry `i` is binding `i` of descriptor set 0 in the shader.
 
 | Binding type | What the call provides |
 |---|---|
@@ -119,6 +123,49 @@ Keep `store = true` when a later call loads the target (`clear = false`) to draw
 single samples of a multisampled image created with `IMAGE_USAGE_SAMPLED` (`texelFetch` on a `sampler2DMS`), but it
 can't be a storage image, uploaded or downloaded. `RasterDrawProgram::alphaToCoverage` turns a fragment's alpha into
 the fraction of the pixel's samples it covers. Integer formats resolve to one of their samples instead of an average.
+
+## Draw state
+
+How a raster draw is rasterized, depth tested and blended is set on its `RasterDrawProgram`, and a call can change any of
+it through `ProgramCall::drawState`, whose fields have the names of the program fields they replace. A field left unset
+uses the program's value: a call without draw state draws exactly as its program was loaded, and nothing carries over to
+the next call. Calls also choose their `viewport` (where the draw lands, and its depth range), `scissor` and
+`blendConstant`; an unset viewport or scissor covers the whole target.
+
+```cpp
+program.depthCompare = COMPARE_OP_GREATER;                         // every call of the program: reversed depth...
+call.depthTarget = {depth, true, 0.0f};                            // ...so cleared to 0
+call.drawState.depthWrite = false;                                 // this call only
+call.drawState.blendEnable = true;
+call.drawState.blendEquation = BLEND_EQUATION_ADDITIVE;
+call.viewport = Viewport{0.0f, 0.0f, width / 2.0f, float(height)}; // left half
+call.scissor = Scissor{0, 0, width / 2, height};
+call.drawState = {};                                               // back to the program's
+```
+
+| Field | Default | Changed per call |
+|---|---|---|
+| `topology` | `PRIMITIVE_TOPOLOGY_TRIANGLE_LIST` | free, within its kind: points, lines or triangles |
+| `cullMode`, `frontFace` | `CULL_MODE_NONE`, `FRONT_FACE_COUNTER_CLOCKWISE` | free |
+| `depthTest`, `depthWrite`, `depthCompare` | `true`, `true`, `COMPARE_OP_LESS` | free |
+| `depthBias` | none | free |
+| `blendEnable`, `blendEquation` | `false`, `BLEND_EQUATION_ALPHA` (straight alpha) | pipeline |
+| `colorWriteMask` | `COLOR_COMPONENT_ALL` | pipeline |
+| `alphaToCoverage` | `false` | pipeline |
+
+The defaults are what PixelKiln did before draw state could be chosen. "Pipeline" state is compiled into the program's
+pipeline: the first call using a combination its program hasn't drawn with yet compiles another pipeline, which can take
+milliseconds, kept until the program is unloaded. The program's own combination is compiled when it is loaded, so put
+what most of its calls use on the program. `BLEND_EQUATION_PREMULTIPLIED_ALPHA`, `BLEND_EQUATION_ADDITIVE` and
+`BLEND_EQUATION_MULTIPLY` are the other common equations; `BLEND_FACTOR_CONSTANT` uses the call's `blendConstant`.
+
+- Clearing (`clear = true`) covers whole targets, whatever the viewport, scissor and write mask.
+- Depth is only written where the depth test is on and passes; `COMPARE_OP_ALWAYS` writes it everywhere.
+- Winding is judged in the target, first row at the top: the full screen triangle (-1,-1), (3,-1), (-1,3) is clockwise.
+  A viewport with a negative height (`{0, h, w, -h}`, +y up) mirrors the draw and every triangle's winding.
+- Designated initializers name the fields in declaration order (`DrawState{.depthTest = false, .blendEnable = true}`),
+  and nested ones name their type: `{.blendEquation = BlendEquation{...}}`.
+- The fields are `std::optional`: `if (call.drawState.depthTest)` asks whether it is set, not whether the test is on.
 
 ## Windowing
 

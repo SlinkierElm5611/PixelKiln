@@ -939,6 +939,19 @@ TEST(record_rejects_invalid_calls)
     CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) { c.vertexBuffers.clear(); })));
     CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) { c.indexType = INDEX_TYPE_UINT16; })));
     CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) { c.drawIndirectBuffer = 12345; })));
+    CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) {
+        c.drawState.depthCompare = static_cast<CompareOp>(42);
+    })));
+    CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) {
+        c.drawState.topology = PRIMITIVE_TOPOLOGY_POINT_LIST;
+    })));
+    CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) {
+        // Also a pipeline it hasn't drawn with: the check comes before it is built.
+        c.drawState.blendEnable = true;
+        c.drawState.colorWriteMask = 1u << 5;
+    })));
+    CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) { c.viewport = Viewport{}; })));
+    CHECK_THROWS_INVALID(kiln.record(brokenDraw([](ProgramCall &c) { c.scissor = Scissor{0, 0, 32, 32}; })));
 
     // Still usable: the failed records left no trace in the open batch or the tickets.
     uint64_t secondTicket = kiln.record(storeCall(program, second, output));
