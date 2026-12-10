@@ -1,0 +1,3 @@
+# Build trees (configure.sh, and CLion's default build directories)
+/build/
+/cmake-build-*/
