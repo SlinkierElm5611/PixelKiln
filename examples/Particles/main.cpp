@@ -63,23 +63,23 @@ int main(int argc, char** argv)
     uint64_t particleBuffer = kiln.createBuffer(count * sizeof(Particle));
     kiln.uploadBuffer(particleBuffer, particles.data(), count * sizeof(Particle));
 
-    uint64_t simulate = kiln.loadComputeProgram(kilnShaders::simulateComp::program());
+    auto simulate = kiln.loadProgram<kilnShaders::simulateComp>();
 
+    // Raster programs are given what their shaders don't say: targets and draw state. The vertex layout of points
+    // comes from points.vert.
     const ImageFormat trailFormat = IMAGE_FORMAT_RGBA16_FLOAT;
-    RasterDrawProgram pointsProgram = PointsShaders::program(); // vertex layout included
-    pointsProgram.topology = PRIMITIVE_TOPOLOGY_POINT_LIST;
-    pointsProgram.blendEnable = true;
-    pointsProgram.colorFormats = {trailFormat};
-    uint64_t points = kiln.loadRasterDrawProgram(pointsProgram);
-
-    RasterDrawProgram fadeProgram = FadeShaders::program();
-    fadeProgram.blendEnable = true;
-    fadeProgram.colorFormats = {trailFormat};
-    uint64_t fade = kiln.loadRasterDrawProgram(fadeProgram);
-
-    RasterDrawProgram blitProgram = BlitShaders::program();
-    blitProgram.colorFormats = {window.format()};
-    uint64_t blit = kiln.loadRasterDrawProgram(blitProgram);
+    auto points = kiln.loadProgram<PointsShaders>([&](RasterDrawProgram &program) {
+        program.topology = PRIMITIVE_TOPOLOGY_POINT_LIST;
+        program.blendEnable = true;
+        program.colorFormats = {trailFormat};
+    });
+    auto fade = kiln.loadProgram<FadeShaders>([&](RasterDrawProgram &program) {
+        program.blendEnable = true;
+        program.colorFormats = {trailFormat};
+    });
+    auto blit = kiln.loadProgram<BlitShaders>([&](RasterDrawProgram &program) {
+        program.colorFormats = {window.format()};
+    });
 
     uint64_t trail = 0;
     uint32_t trailWidth = 0, trailHeight = 0;
@@ -120,20 +120,14 @@ int main(int argc, char** argv)
         simulateParams.time = window.time();
         simulateParams.aspect = aspect;
         simulateParams.count = count;
-        ProgramCall simulateCall{};
-        simulateCall.type = PROGRAM_TYPE_COMPUTE;
-        simulateCall.program = simulate;
+        ProgramCall simulateCall = simulate.callCovering(count); // one invocation per particle
         simulateCall.bindings = {{.resource = particleBuffer}, {.data = &simulateParams, .size = sizeof(simulateParams)}};
-        const uint32_t groupSize = kilnShaders::simulateComp::localSize[0];
-        simulateCall.groupCountX = (count + groupSize - 1) / groupSize;
         kiln.record(simulateCall);
 
         // 2. Fade the previous trails.
         const float fadeColor[4] = {0.0f, 0.0f, 0.0f, 0.12f};
         static_assert(sizeof(fadeColor) == FadeShaders::uniformBufferSizes[0]);
-        ProgramCall fadeCall{};
-        fadeCall.type = PROGRAM_TYPE_RASTER_DRAW;
-        fadeCall.program = fade;
+        ProgramCall fadeCall = fade.call();
         fadeCall.bindings = {{.data = fadeColor, .size = sizeof(fadeColor)}};
         fadeCall.colorTargets = {{trail, clearTrail, {0.0f, 0.0f, 0.0f, 1.0f}}};
         fadeCall.vertexCount = 3;
@@ -142,9 +136,7 @@ int main(int argc, char** argv)
         // 3. Draw the particles on top, straight from the buffer the simulation wrote.
         const float pointParams[2] = {aspect, 0.35f};
         static_assert(sizeof(pointParams) == PointsShaders::uniformBufferSizes[0]);
-        ProgramCall pointsCall{};
-        pointsCall.type = PROGRAM_TYPE_RASTER_DRAW;
-        pointsCall.program = points;
+        ProgramCall pointsCall = points.call();
         pointsCall.bindings = {{.data = pointParams, .size = sizeof(pointParams)}};
         pointsCall.colorTargets = {{trail, false}};
         pointsCall.vertexBuffers = {particleBuffer};
@@ -157,9 +149,7 @@ int main(int argc, char** argv)
         // 4. Show the trail image in the window.
         const float scale[2] = {1.0f, 1.0f};
         static_assert(sizeof(scale) == BlitShaders::uniformBufferSizes[1]);
-        ProgramCall blitCall{};
-        blitCall.type = PROGRAM_TYPE_RASTER_DRAW;
-        blitCall.program = blit;
+        ProgramCall blitCall = blit.call();
         blitCall.bindings = {{.resource = trail, .sampler = {SAMPLER_FILTER_NEAREST}},
                              {.data = scale, .size = sizeof(scale)}};
         blitCall.colorTargets = {{image, true}};

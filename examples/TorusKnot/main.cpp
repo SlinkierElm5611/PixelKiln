@@ -159,12 +159,17 @@ int main(int argc, char** argv)
         }
     }
 
-    RasterDrawProgram knotProgram = KnotShaders::program(); // vertex layout included
-    knotProgram.colorFormats = {window.format()};
-    knotProgram.depthFormat = depthFormat;
-    uint64_t aliasedKnot = kiln.loadRasterDrawProgram(knotProgram);
-    knotProgram.samples = samples;
-    uint64_t smoothKnot = samples > 1 ? kiln.loadRasterDrawProgram(knotProgram) : aliasedKnot;
+    // The knot program with and without MSAA. It is given what its shaders don't say, its targets and sample count;
+    // the vertex layout comes from knot.vert.
+    auto loadKnot = [&](uint32_t knotSamples) {
+        return kiln.loadProgram<KnotShaders>([&](RasterDrawProgram &program) {
+            program.colorFormats = {window.format()};
+            program.depthFormat = depthFormat;
+            program.samples = knotSamples;
+        });
+    };
+    auto aliasedKnot = loadKnot(1);
+    auto smoothKnot = samples > 1 ? loadKnot(samples) : aliasedKnot;
 
     bool msaa = samples > 1;
     bool paused = false;
@@ -217,8 +222,7 @@ int main(int argc, char** argv)
         params.eye[2] = 9.5f;
 
         const float background[4] = {0.03f, 0.035f, 0.05f, 1.0f};
-        ProgramCall call{};
-        call.type = PROGRAM_TYPE_RASTER_DRAW;
+        ProgramCall call = (msaa ? smoothKnot : aliasedKnot).call();
         call.bindings = {{.data = &params, .size = sizeof(params)}};
         call.vertexBuffers = {vertexBuffer};
         call.indexBuffer = indexBuffer;
@@ -226,12 +230,10 @@ int main(int argc, char** argv)
         call.indexCount = uint32_t(indices.size());
         if (msaa) {
             // Resolved into the window at the end of the call; the samples themselves are never written to memory.
-            call.program = smoothKnot;
             call.colorTargets = {{.image = color, .clearColor = {background[0], background[1], background[2], 1.0f},
                                   .resolveImage = image, .store = false}};
             call.depthTarget = {.image = depth, .store = false};
         } else {
-            call.program = aliasedKnot;
             call.colorTargets = {{.image = image, .clearColor = {background[0], background[1], background[2], 1.0f}}};
             call.depthTarget = {.image = aliasedDepth, .store = false};
         }

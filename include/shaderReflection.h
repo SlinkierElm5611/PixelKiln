@@ -12,6 +12,7 @@
 
 // pixelkiln_add_shaders(<target> REFLECT <shader>...) generates <shader>.reflect.h for each shader, defining a struct
 // that describes it from its SPIR-V: simulate.comp becomes kilnShaders::simulateComp, with
+//   name                    the shader's file name, "simulate.comp"
 //   stage                   the ShaderStage
 //   shader                  the SPIR-V as a Shader
 //   uniformBindings         std::array of UniformBindingType, index == binding number in set 0
@@ -19,6 +20,7 @@
 //   pushConstantSize        bytes the push_constant block covers, 0 without one
 // compute shaders also have
 //   localSize               std::array of the workgroup size (local_size_x/y/z)
+//   Program                 ComputeProgram, the type of their description
 //   program()               the ComputeProgram
 // and vertex shaders
 //   packedVertexAttributes  std::array of VertexAttribute: the inputs in location order, interleaved in vertex buffer 0
@@ -27,6 +29,7 @@
 //   packedVertexLayout()    the VertexLayout of that layout, empty without inputs
 // Shaders a PixelKiln program can't use (descriptor sets other than 0, descriptor arrays, non 2D images, inputs no
 // VertexFormat matches...) fail the build. RasterDrawShaders below combines a vertex and a fragment shader.
+// PixelKiln::loadProgram loads a reflected compute shader or RasterDrawShaders in one call.
 
 // The stage a reflected shader is for.
 enum ShaderStage {
@@ -82,6 +85,24 @@ constexpr std::array<uint32_t, (A > B ? A : B)> mergeUniformBufferSizes(const st
     return merged;
 }
 
+// "a + b" from two names, as a null terminated array.
+template <std::size_t A, std::size_t B>
+constexpr std::array<char, A + B + 2> joinNames(const char (&a)[A], const char (&b)[B])
+{
+    std::array<char, A + B + 2> joined{};
+    std::size_t length = 0;
+    for (std::size_t i = 0; i + 1 < A; i++) {
+        joined[length++] = a[i];
+    }
+    for (char c : {' ', '+', ' '}) {
+        joined[length++] = c;
+    }
+    for (std::size_t i = 0; i < B; i++) {
+        joined[length++] = b[i];
+    }
+    return joined;
+}
+
 // A raster draw program's two reflected shaders together, e.g.
 //   using Points = kilnShaders::RasterDrawShaders<kilnShaders::pointsVert, kilnShaders::pointsFrag>;
 //   RasterDrawProgram program = Points::program();
@@ -94,6 +115,11 @@ struct RasterDrawShaders {
     static_assert(FragmentShader::stage == SHADER_STAGE_FRAGMENT, "the second shader must be a fragment shader");
     static_assert(uniformBindingsCompatible(VertexShader::uniformBindings, FragmentShader::uniformBindings),
                   "the vertex and fragment shaders use a binding for different types of resources");
+
+    using Program = RasterDrawProgram;
+    // "<vertex shader file> + <fragment shader file>", e.g. "points.vert + points.frag".
+    static constexpr auto nameStorage = joinNames(VertexShader::name, FragmentShader::name);
+    static constexpr const char* name = nameStorage.data();
 
     static constexpr auto uniformBindings =
         mergeUniformBindings(VertexShader::uniformBindings, FragmentShader::uniformBindings);

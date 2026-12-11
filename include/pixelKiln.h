@@ -6,6 +6,7 @@
 #define PIXELKILN_PIXELKILN_H
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "computeProgram.h"
@@ -14,6 +15,7 @@
 #include "nativeWindow.h"
 #include "programCall.h"
 #include "rasterDrawProgram.h"
+#include "reflectedProgram.h"
 #include "swapchainDesc.h"
 
 class PixelKilnImpl;
@@ -31,6 +33,23 @@ public:
     uint64_t loadComputeProgram(const ComputeProgram &program, const char* debugName = nullptr);
     uint64_t loadRasterDrawProgram(const RasterDrawProgram &program, const char* debugName = nullptr);
     void unloadProgram(uint64_t program);
+    // Loads the program of reflected shaders (pixelkiln_add_shaders(... REFLECT ...), see shaderReflection.h): a
+    // compute shader like kilnShaders::scaleComp, or kilnShaders::RasterDrawShaders<Vertex, Fragment>. The program is
+    // Shaders::program(), changed by configure first if given: a raster program needs what its shaders don't say, at
+    // least its colorFormats or depthFormat. debugName defaults to the shaders' file names. The returned program makes
+    // its calls (see ReflectedProgram):
+    //   auto scale = kiln.loadProgram<kilnShaders::scaleComp>();
+    //   auto draw = kiln.loadProgram<Shaders>([](RasterDrawProgram &program) { program.colorFormats = {format}; });
+    //   ProgramCall call = scale.callCovering(count);
+    template <typename Shaders>
+    ReflectedProgram<Shaders> loadProgram(
+        const std::function<void(typename ReflectedProgram<Shaders>::Description &)> &configure = {},
+        const char* debugName = Shaders::name);
+    template <typename Shaders>
+    void unloadProgram(const ReflectedProgram<Shaders> &program)
+    {
+        unloadProgram(program.handle);
+    }
 
     // Buffers can be used as vertex, index, storage and indirect buffers.
     uint64_t createBuffer(uint64_t size, const char* debugName = nullptr);
@@ -105,6 +124,27 @@ public:
     PixelKiln(Config config);
     ~PixelKiln();
 };
+
+template <typename Shaders>
+ReflectedProgram<Shaders> PixelKiln::loadProgram(
+    const std::function<void(typename ReflectedProgram<Shaders>::Description &)> &configure, const char* debugName)
+{
+    ReflectedProgram<Shaders> program;
+    if constexpr (kilnShaders::detail::IsProgramShaders<Shaders>::value) { // else ReflectedProgram reports Shaders
+        typename ReflectedProgram<Shaders>::Description description = Shaders::program();
+        if (configure) {
+            configure(description);
+        }
+        if constexpr (ReflectedProgram<Shaders>::isCompute) {
+            program.handle = loadComputeProgram(description, debugName);
+        } else {
+            program.handle = loadRasterDrawProgram(description, debugName);
+            program.colorTargetCount = uint32_t(description.colorFormats.size());
+            program.vertexBufferCount = uint32_t(description.vertexLayout.buffers.size());
+        }
+    }
+    return program;
+}
 
 
 #endif //PIXELKILN_PIXELKILN_H

@@ -50,12 +50,6 @@ struct StepParams {
 // The step shader's uniform block (binding 2) and this struct must have the same layout.
 static_assert(sizeof(StepParams) == kilnShaders::stepComp::uniformBufferSizes[2]);
 
-// Workgroups of groupSize invocations covering size (the shaders skip the invocations past the edge).
-static uint32_t groupsCovering(uint32_t size, uint32_t groupSize)
-{
-    return (size + groupSize - 1) / groupSize;
-}
-
 // All feed chemical, with a few random square seeds of the second one.
 static std::vector<float> seedCells()
 {
@@ -89,11 +83,11 @@ int main(int argc, char** argv)
     kiln.uploadBuffer(cells[0], seed.data(), cellBytes);
     uint64_t colors = kiln.createImage({GRID_SIZE, GRID_SIZE, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_STORAGE | IMAGE_USAGE_SAMPLED});
 
-    uint64_t step = kiln.loadComputeProgram(kilnShaders::stepComp::program());
-    uint64_t colorize = kiln.loadComputeProgram(kilnShaders::colorizeComp::program());
-    RasterDrawProgram blitProgram = BlitShaders::program();
-    blitProgram.colorFormats = {window.format()};
-    uint64_t blit = kiln.loadRasterDrawProgram(blitProgram);
+    auto step = kiln.loadProgram<kilnShaders::stepComp>();
+    auto colorize = kiln.loadProgram<kilnShaders::colorizeComp>();
+    auto blit = kiln.loadProgram<BlitShaders>([&](RasterDrawProgram &program) {
+        program.colorFormats = {window.format()};
+    });
 
     const Preset* preset = &PRESETS[0];
     bool paused = false;
@@ -133,33 +127,23 @@ int main(int argc, char** argv)
         }
 
         for (int i = 0; i < (paused ? 0 : STEPS_PER_FRAME); i++) {
-            ProgramCall stepCall{};
-            stepCall.type = PROGRAM_TYPE_COMPUTE;
-            stepCall.program = step;
+            ProgramCall stepCall = step.callCovering(GRID_SIZE, GRID_SIZE); // one invocation per cell
             stepCall.bindings = {{.resource = cells[current]}, {.resource = cells[1 - current]},
                                  {.data = &params, .size = sizeof(params)}};
-            stepCall.groupCountX = groupsCovering(GRID_SIZE, kilnShaders::stepComp::localSize[0]);
-            stepCall.groupCountY = groupsCovering(GRID_SIZE, kilnShaders::stepComp::localSize[1]);
             kiln.record(stepCall);
             current = 1 - current;
         }
 
         const uint32_t size[2] = {GRID_SIZE, GRID_SIZE};
         static_assert(sizeof(size) == kilnShaders::colorizeComp::uniformBufferSizes[2]);
-        ProgramCall colorizeCall{};
-        colorizeCall.type = PROGRAM_TYPE_COMPUTE;
-        colorizeCall.program = colorize;
+        ProgramCall colorizeCall = colorize.callCovering(GRID_SIZE, GRID_SIZE);
         colorizeCall.bindings = {{.resource = cells[current]}, {.resource = colors}, {.data = size, .size = sizeof(size)}};
-        colorizeCall.groupCountX = groupsCovering(GRID_SIZE, kilnShaders::colorizeComp::localSize[0]);
-        colorizeCall.groupCountY = groupsCovering(GRID_SIZE, kilnShaders::colorizeComp::localSize[1]);
         kiln.record(colorizeCall);
         // The steps and the colorizing go to the GPU as one submission. It is flushed on its own, before the blit is
         // recorded: the blit's submission waits for the window to release the swapchain image, this one doesn't.
         kiln.flush();
 
-        ProgramCall blitCall{};
-        blitCall.type = PROGRAM_TYPE_RASTER_DRAW;
-        blitCall.program = blit;
+        ProgramCall blitCall = blit.call();
         blitCall.bindings = {{.resource = colors, .sampler = {SAMPLER_FILTER_LINEAR}},
                              {.data = scale, .size = sizeof(scale)}};
         blitCall.colorTargets = {{image, true}};

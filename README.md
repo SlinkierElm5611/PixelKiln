@@ -46,21 +46,36 @@ pixelkiln_add_shaders(MyApp REFLECT shaders/scale.comp shaders/points.vert shade
 SDK): a struct describing the shader in PixelKiln's terms, so bindings, uniform block sizes and vertex layouts aren't
 repeated by hand.
 
+`kiln.loadProgram` loads a reflected compute shader, or a vertex and fragment shader pair, in one call. The program it
+returns sets up its calls: type, program handle, a debug label and a slot for each binding, color target and vertex
+buffer, and for compute programs the workgroups covering a size. What is left is what the program runs on:
+
 ```cpp
 #include "scale.comp.reflect.h"
 #include "points.vert.reflect.h"
 #include "points.frag.reflect.h"
 
-using Scale = kilnShaders::scaleComp;
-uint64_t scale = kiln.loadComputeProgram(Scale::program());
-static_assert(sizeof(ScaleParams) == Scale::uniformBufferSizes[0]); // the C++ struct matches the uniform block
-call.groupCountX = (count + Scale::localSize[0] - 1) / Scale::localSize[0];
+auto scale = kiln.loadProgram<kilnShaders::scaleComp>();
+static_assert(sizeof(ScaleParams) == kilnShaders::scaleComp::uniformBufferSizes[0]); // the struct matches the block
+ProgramCall call = scale.callCovering(count); // workgroups of the shader's local size, one invocation per value
+call.bindings = {{.data = &params, .size = sizeof(params)}, {.resource = input}, {.resource = output}};
+kiln.call(call);
 
-// Shaders, bindings and push constants of both stages, and the vertex shader's inputs packed in vertex buffer 0.
+// Shaders, bindings and push constants of both stages, and the vertex shader's inputs packed in vertex buffer 0. The
+// lambda adds what shaders don't say, here the target format, and can change the rest (draw state, vertex layout...).
 using Points = kilnShaders::RasterDrawShaders<kilnShaders::pointsVert, kilnShaders::pointsFrag>;
-RasterDrawProgram points = Points::program();
-points.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+auto points = kiln.loadProgram<Points>([](RasterDrawProgram &program) {
+    program.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+});
+ProgramCall draw = points.call();
+draw.colorTargets[0].image = target;
+draw.vertexBuffers[0] = vertices;
+draw.vertexCount = vertexCount;
 ```
+
+Debuggers show the programs and calls under their shaders' file names (`scale.comp`, `points.vert + points.frag`). The
+reflected descriptions are also there to change or load by hand (`kilnShaders::scaleComp::program()`,
+`Points::program()` with `loadComputeProgram` / `loadRasterDrawProgram`).
 
 Shaders a PixelKiln program can't use fail the build, with the reason: descriptor sets other than 0, descriptor arrays,
 separate images and samplers, samplers or storage images that aren't 2D, vertex inputs no `VertexFormat` matches.

@@ -1,15 +1,18 @@
 // The reflection headers pixelkiln_add_shaders(... REFLECT ...) generates for the test shaders, checked against what
 // the other tests describe by hand for the same shaders. Those descriptions are known to be right: the tests using them
 // pass under the validation layer. Block sizes are checked against the shaders' declarations (std140), workgroup sizes
-// against their local_size. The shaders the generator must reject are tested by reflectionError.cmake.
+// against their local_size. Then PixelKiln::loadProgram, which loads programs from these headers, and the calls its
+// programs set up. The shaders the generator must reject are tested by reflectionError.cmake.
 
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <vector>
 
 #include "pixelKiln.h"
 #include "shaderReflection.h"
 #include "testFramework.h"
+#include "testUtil.h"
 
 #include "background.vert.reflect.h"
 #include "double.comp.reflect.h"
@@ -196,6 +199,8 @@ TEST(reflection_shader_spirv)
     CHECK(scaleComp::stage == SHADER_STAGE_COMPUTE);
     CHECK(positionVert::stage == SHADER_STAGE_VERTEX);
     CHECK(solidFrag::stage == SHADER_STAGE_FRAGMENT);
+    CHECK(std::strcmp(scaleComp::name, "scale.comp") == 0);
+    CHECK(std::strcmp(RasterDrawShaders<positionVert, solidFrag>::name, "position.vert + solid.frag") == 0);
 }
 
 // Programs straight from reflection load: PixelKiln accepts every description the headers produce.
@@ -222,4 +227,130 @@ TEST(reflection_programs_load)
         CHECK(program != 0);
         kiln.unloadProgram(program);
     }
+}
+
+// What loadProgram loads and the calls its programs set up.
+TEST(reflection_load_program_calls)
+{
+    PixelKiln kiln;
+    auto scale = kiln.loadProgram<scaleComp>();
+    REQUIRE(scale.handle != 0);
+    ProgramCall call = scale.call();
+    CHECK(call.type == PROGRAM_TYPE_COMPUTE);
+    CHECK_EQ(call.program, scale.handle);
+    CHECK(call.debugLabel && std::strcmp(call.debugLabel, "scale.comp") == 0);
+    CHECK_EQ(call.bindings.size(), size_t(3));
+    CHECK(call.colorTargets.empty());
+    CHECK(call.vertexBuffers.empty());
+
+    // scale.comp has workgroups of 64, gradient.comp of 8 x 8.
+    ProgramCall covering = scale.callCovering(1000);
+    CHECK_EQ(covering.program, scale.handle);
+    CHECK_EQ(covering.bindings.size(), size_t(3));
+    CHECK_EQ(covering.groupCountX, 16u);
+    CHECK_EQ(covering.groupCountY, 1u);
+    CHECK_EQ(covering.groupCountZ, 1u);
+    CHECK_EQ(scale.callCovering(64).groupCountX, 1u);
+    CHECK_EQ(scale.callCovering(65).groupCountX, 2u);
+    CHECK_EQ(scale.callCovering(UINT32_MAX).groupCountX, uint32_t((uint64_t(UINT32_MAX) + 63) / 64));
+    auto gradient = kiln.loadProgram<gradientComp>(nullptr, "named gradient");
+    ProgramCall gradientCall = gradient.callCovering(30, 17);
+    CHECK_EQ(gradientCall.groupCountX, 4u);
+    CHECK_EQ(gradientCall.groupCountY, 3u);
+    CHECK_EQ(gradientCall.groupCountZ, 1u);
+    CHECK_EQ(gradientCall.bindings.size(), size_t(2));
+
+    // configure changes the reflected description before it is loaded.
+    using Textured = RasterDrawShaders<texturedVert, texturedFrag>;
+    bool configured = false;
+    auto textured = kiln.loadProgram<Textured>([&](RasterDrawProgram &program) {
+        configured = true;
+        CHECK(program.vertexShader.spirv == texturedVert::spirv);
+        CHECK((program.uniformBindings == UniformBindings{buffer, sampler}));
+        CHECK_EQ(program.vertexLayout.buffers.size(), size_t(1));
+        program.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+        program.depthFormat = IMAGE_FORMAT_D32_FLOAT;
+    });
+    CHECK(configured);
+    CHECK_EQ(textured.colorTargetCount, 1u);
+    CHECK_EQ(textured.vertexBufferCount, 1u);
+    ProgramCall draw = textured.call();
+    CHECK(draw.type == PROGRAM_TYPE_RASTER_DRAW);
+    CHECK_EQ(draw.program, textured.handle);
+    CHECK(draw.debugLabel && std::strcmp(draw.debugLabel, "textured.vert + textured.frag") == 0);
+    CHECK_EQ(draw.bindings.size(), size_t(2));
+    CHECK_EQ(draw.colorTargets.size(), size_t(1));
+    CHECK_EQ(draw.vertexBuffers.size(), size_t(1));
+
+    auto background = kiln.loadProgram<RasterDrawShaders<backgroundVert, solidFrag>>([](RasterDrawProgram &program) {
+        program.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM, IMAGE_FORMAT_RGBA8_UNORM};
+    });
+    CHECK_EQ(background.call().colorTargets.size(), size_t(2));
+    CHECK(background.call().vertexBuffers.empty());
+
+    kiln.unloadProgram(background);
+    kiln.unloadProgram(textured);
+    kiln.unloadProgram(gradient);
+    kiln.unloadProgram(scale);
+}
+
+// Programs from loadProgram run with nothing but their resources filled into the calls they set up.
+TEST(reflection_load_program_runs)
+{
+    PixelKiln kiln;
+
+    // scale.comp: output[i] = input[i] * scale + bias, over more values than one workgroup.
+    auto scale = kiln.loadProgram<scaleComp>();
+    const uint32_t count = 1000;
+    std::vector<float> input(count);
+    for (uint32_t i = 0; i < count; i++) {
+        input[i] = float(i);
+    }
+    uint64_t inputBuffer = kiln.createBuffer(count * sizeof(float));
+    uint64_t outputBuffer = kiln.createBuffer(count * sizeof(float));
+    kiln.uploadBuffer(inputBuffer, input.data(), count * sizeof(float));
+    struct {
+        float scale, bias;
+        uint32_t count;
+    } params{2.0f, 1.0f, count};
+    static_assert(sizeof(params) == scaleComp::uniformBufferSizes[0]);
+    ProgramCall scaleCall = scale.callCovering(count);
+    scaleCall.bindings[0] = {.data = &params, .size = sizeof(params)};
+    scaleCall.bindings[1].resource = inputBuffer;
+    scaleCall.bindings[2].resource = outputBuffer;
+    kiln.call(scaleCall);
+    std::vector<float> output = download<float>(kiln, outputBuffer, count);
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        wrong += output[i] != input[i] * 2.0f + 1.0f;
+    }
+    CHECK_EQ(wrong, 0u);
+
+    // position.vert + solid.frag: a triangle covering the whole target, in the uniform color.
+    auto solid = kiln.loadProgram<RasterDrawShaders<positionVert, solidFrag>>([](RasterDrawProgram &program) {
+        program.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+    });
+    const float positions[] = {-1.0f, -1.0f, 0.0f, 1.0f, 3.0f, -1.0f, 0.0f, 1.0f, -1.0f, 3.0f, 0.0f, 1.0f};
+    uint64_t triangle = kiln.createBuffer(sizeof(positions));
+    kiln.uploadBuffer(triangle, positions, sizeof(positions));
+    const uint32_t size = 16;
+    uint64_t color = kiln.createImage({size, size, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_COLOR_TARGET});
+    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    ProgramCall draw = solid.call();
+    draw.bindings[0] = {.data = green, .size = sizeof(green)};
+    draw.colorTargets[0].image = color;
+    draw.vertexBuffers[0] = triangle;
+    draw.vertexCount = 3;
+    kiln.call(draw);
+    std::vector<uint8_t> pixels = downloadPixels(kiln, color, size, size);
+    CHECK_EQ(pixelAt(pixels, size, 0, 0), packRgba(0, 255, 0, 255));
+    CHECK_EQ(pixelAt(pixels, size, size / 2, size / 2), packRgba(0, 255, 0, 255));
+    CHECK_EQ(pixelAt(pixels, size, size - 1, size - 1), packRgba(0, 255, 0, 255));
+
+    kiln.destroyImage(color);
+    kiln.destroyBuffer(triangle);
+    kiln.destroyBuffer(outputBuffer);
+    kiln.destroyBuffer(inputBuffer);
+    kiln.unloadProgram(solid);
+    kiln.unloadProgram(scale);
 }

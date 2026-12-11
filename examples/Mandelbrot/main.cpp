@@ -32,21 +32,15 @@ struct MandelbrotParams {
 // The shader's uniform block (binding 1) and this struct must have the same layout.
 static_assert(sizeof(MandelbrotParams) == kilnShaders::mandelbrotComp::uniformBufferSizes[1]);
 
-// Workgroups of groupSize invocations covering size (the shaders skip the invocations past the edge).
-static uint32_t groupsCovering(uint32_t size, uint32_t groupSize)
-{
-    return (size + groupSize - 1) / groupSize;
-}
-
 int main(int argc, char** argv)
 {
     PixelKiln kiln;
     ExampleWindow window(kiln, "PixelKiln - Mandelbrot", 1280, 800, argc, argv);
 
-    uint64_t mandelbrot = kiln.loadComputeProgram(kilnShaders::mandelbrotComp::program());
-    RasterDrawProgram blitProgram = BlitShaders::program();
-    blitProgram.colorFormats = {window.format()};
-    uint64_t blit = kiln.loadRasterDrawProgram(blitProgram);
+    auto mandelbrot = kiln.loadProgram<kilnShaders::mandelbrotComp>();
+    auto blit = kiln.loadProgram<BlitShaders>([&](RasterDrawProgram &program) {
+        program.colorFormats = {window.format()};
+    });
 
     const double homeX = -0.6, homeY = 0.0, homeSpan = 3.0; // span = plane height visible
     const double targetX = -0.743643887037151, targetY = 0.131825904205330;
@@ -129,21 +123,15 @@ int main(int argc, char** argv)
         params.width = fractalWidth;
         params.height = fractalHeight;
         params.maxIterations = uint32_t(std::clamp(100.0 + 60.0 * std::log2(homeSpan / span), 100.0, 1500.0));
-        ProgramCall compute{};
-        compute.type = PROGRAM_TYPE_COMPUTE;
-        compute.program = mandelbrot;
+        ProgramCall compute = mandelbrot.callCovering(fractalWidth, fractalHeight); // one invocation per pixel
         compute.bindings = {{.resource = fractal}, {.data = &params, .size = sizeof(params)}};
-        compute.groupCountX = groupsCovering(fractalWidth, kilnShaders::mandelbrotComp::localSize[0]);
-        compute.groupCountY = groupsCovering(fractalHeight, kilnShaders::mandelbrotComp::localSize[1]);
         // Submitted right away (call() is record() and flush()), on its own: the blit's submission waits for the window
         // to release the swapchain image, the fractal doesn't have to.
         kiln.call(compute);
 
         const float blitScale[2] = {1.0f, 1.0f};
         static_assert(sizeof(blitScale) == BlitShaders::uniformBufferSizes[1]);
-        ProgramCall blitCall{};
-        blitCall.type = PROGRAM_TYPE_RASTER_DRAW;
-        blitCall.program = blit;
+        ProgramCall blitCall = blit.call();
         blitCall.bindings = {{.resource = fractal, .sampler = {SAMPLER_FILTER_NEAREST}},
                              {.data = blitScale, .size = sizeof(blitScale)}};
         blitCall.colorTargets = {{image, true}};
