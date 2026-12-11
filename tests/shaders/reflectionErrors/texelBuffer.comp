@@ -1,0 +1,13 @@
+// Expected error: binding 0 ('texels') has type samplerBuffer
+#version 450
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform samplerBuffer texels;
+layout(set = 0, binding = 7) buffer Output {
+    vec4 values[];
+} outputData;
+
+void main()
+{
+    outputData.values[0] = texelFetch(texels, 0);
+}

@@ -3,7 +3,9 @@
 //
 
 // Two compute programs: one scales a storage buffer using uniform parameters, one writes a gradient into a storage
-// image. Both results are downloaded and checked.
+// image. Both results are downloaded and checked. The programs come from the shaders' reflection headers, generated
+// by pixelkiln_add_shaders(... REFLECT ...): bindings, uniform block sizes and workgroup sizes are read from the
+// SPIR-V instead of being repeated here.
 
 #include <cmath>
 #include <cstdint>
@@ -12,18 +14,16 @@
 
 #include "pixelKiln.h"
 
-static const uint32_t scaleSpirv[] =
-#include "scale.comp.h"
-;
-static const uint32_t gradientSpirv[] =
-#include "gradient.comp.h"
-;
+#include "gradient.comp.reflect.h"
+#include "scale.comp.reflect.h"
 
 struct ScaleParams {
     float scale;
     float bias;
     uint32_t count;
 };
+// The shader's uniform block (binding 0) and this struct must have the same layout.
+static_assert(sizeof(ScaleParams) == kilnShaders::scaleComp::uniformBufferSizes[0]);
 
 int main()
 {
@@ -31,10 +31,7 @@ int main()
     int failures = 0;
 
     // Storage buffers: out[i] = in[i] * scale + bias
-    uint64_t scale = kiln.loadComputeProgram({
-        {scaleSpirv, sizeof(scaleSpirv)},
-        {UNIFORM_BINDING_TYPE_BUFFER, UNIFORM_BINDING_TYPE_STORAGE_BUFFER, UNIFORM_BINDING_TYPE_STORAGE_BUFFER},
-    });
+    uint64_t scale = kiln.loadComputeProgram(kilnShaders::scaleComp::program());
     const uint32_t count = 1000;
     std::vector<float> input(count);
     for (uint32_t i = 0; i < count; i++) {
@@ -53,7 +50,8 @@ int main()
         {.resource = inputBuffer},
         {.resource = outputBuffer},
     };
-    scaleCall.groupCountX = (count + 63) / 64;
+    const uint32_t scaleGroupSize = kilnShaders::scaleComp::localSize[0];
+    scaleCall.groupCountX = (count + scaleGroupSize - 1) / scaleGroupSize;
     uint64_t ticket = kiln.call(scaleCall);
     kiln.wait(ticket);
     if (!kiln.isComplete(ticket)) {
@@ -73,19 +71,16 @@ int main()
         }
     }
 
-    // Storage image: pixel (x, y) = (x, y, 0, 255). Binding 0 is a hole.
-    uint64_t gradient = kiln.loadComputeProgram({
-        {gradientSpirv, sizeof(gradientSpirv)},
-        {UNIFORM_BINDING_TYPE_EMPTY, UNIFORM_BINDING_TYPE_STORAGE_IMAGE},
-    });
+    // Storage image: pixel (x, y) = (x, y, 0, 255). Binding 0 is a hole (UNIFORM_BINDING_TYPE_EMPTY).
+    uint64_t gradient = kiln.loadComputeProgram(kilnShaders::gradientComp::program());
     const uint32_t size = 32;
     uint64_t image = kiln.createImage({size, size, IMAGE_FORMAT_RGBA8_UNORM, IMAGE_USAGE_STORAGE});
     ProgramCall gradientCall{};
     gradientCall.type = PROGRAM_TYPE_COMPUTE;
     gradientCall.program = gradient;
     gradientCall.bindings = {{}, {.resource = image}};
-    gradientCall.groupCountX = size / 8;
-    gradientCall.groupCountY = size / 8;
+    gradientCall.groupCountX = size / kilnShaders::gradientComp::localSize[0];
+    gradientCall.groupCountY = size / kilnShaders::gradientComp::localSize[1];
     kiln.call(gradientCall);
 
     std::vector<uint8_t> pixels(size * size * 4);

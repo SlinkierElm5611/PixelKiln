@@ -3,6 +3,7 @@
 #   ctest --test-dir <build> --output-on-failure
 #   ctest --test-dir <build> -L example            # only the examples
 #   ctest --test-dir <build> -L MoltenVK_icd       # only one driver variant (see PIXELKILN_TEST_DRIVER_FILES)
+#   ctest --test-dir <build> -L reflection         # only the shaders the reflection generator must reject
 #
 # Tests run under the Khronos validation layer with synchronization validation. Validation messages are printed to
 # help debugging, but a test's pass/fail comes from its own CHECK/CHECK_EQ/REQUIRE assertions (the process exit
@@ -22,7 +23,8 @@ file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test*.cpp)
 add_executable(PixelKilnTests ${TEST_SOURCES})
 target_link_libraries(PixelKilnTests PRIVATE PixelKiln)
 target_include_directories(PixelKilnTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-pixelkiln_add_shaders(PixelKilnTests
+# REFLECT: testReflection.cpp checks the generated headers against what the other tests describe by hand.
+pixelkiln_add_shaders(PixelKilnTests REFLECT
     shaders/scale.comp
     shaders/double.comp
     shaders/gradient.comp
@@ -132,6 +134,20 @@ endforeach()
 
 foreach(example ComputeBasic)
     pixelkiln_add_test(example.${example} example $<TARGET_FILE:${example}>)
+endforeach()
+
+# pixelkiln_add_shaders(... REFLECT ...) must fail the build on shaders a PixelKiln program can't use: one test per
+# shader in shaders/reflectionErrors, whose first line names the error expected (see reflectionError.cmake).
+file(GLOB REFLECTION_ERROR_SHADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/reflectionErrors/*)
+foreach(shader ${REFLECTION_ERROR_SHADERS})
+    get_filename_component(name ${shader} NAME)
+    add_test(NAME reflection_error.${name}
+             COMMAND ${CMAKE_COMMAND} -DSHADER=${shader} -DGLSLC=$<TARGET_FILE:Vulkan::glslc>
+                     -DSPIRV_CROSS=${PIXELKILN_SPIRV_CROSS}
+                     -DGENERATOR=${PixelKiln_SOURCE_DIR}/cmake/pixelKilnReflect.cmake
+                     -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/reflectionErrors
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/reflectionError.cmake)
+    set_tests_properties(reflection_error.${name} PROPERTIES LABELS "reflection")
 endforeach()
 
 # Fails if a TEST() wasn't picked up by the regex above (e.g. indented) or a name is registered twice.

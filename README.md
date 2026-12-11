@@ -32,6 +32,40 @@ program can build more later, for calls that change its blending, see [Draw stat
 Large data (vertex, index and storage buffers, textures) is uploaded by the programmer with `uploadBuffer` /
 `uploadImage` and referenced by handle.
 
+## Shaders
+
+Programs take SPIR-V. `pixelkiln_add_shaders` (`cmake/pixelKilnShaders.cmake`) compiles GLSL with glslc at build time,
+into headers to `#include`:
+
+```cmake
+pixelkiln_add_shaders(MyApp shaders/scale.comp)                      # scale.comp.h, a SPIR-V array initializer
+pixelkiln_add_shaders(MyApp REFLECT shaders/scale.comp shaders/points.vert shaders/points.frag)
+```
+
+`REFLECT` also generates `<shader>.reflect.h` from each shader's SPIR-V reflection (spirv-cross, part of the Vulkan
+SDK): a struct describing the shader in PixelKiln's terms, so bindings, uniform block sizes and vertex layouts aren't
+repeated by hand.
+
+```cpp
+#include "scale.comp.reflect.h"
+#include "points.vert.reflect.h"
+#include "points.frag.reflect.h"
+
+using Scale = kilnShaders::scaleComp;
+uint64_t scale = kiln.loadComputeProgram(Scale::program());
+static_assert(sizeof(ScaleParams) == Scale::uniformBufferSizes[0]); // the C++ struct matches the uniform block
+call.groupCountX = (count + Scale::localSize[0] - 1) / Scale::localSize[0];
+
+// Shaders, bindings and push constants of both stages, and the vertex shader's inputs packed in vertex buffer 0.
+using Points = kilnShaders::RasterDrawShaders<kilnShaders::pointsVert, kilnShaders::pointsFrag>;
+RasterDrawProgram points = Points::program();
+points.colorFormats = {IMAGE_FORMAT_RGBA8_UNORM};
+```
+
+Shaders a PixelKiln program can't use fail the build, with the reason: descriptor sets other than 0, descriptor arrays,
+separate images and samplers, samplers or storage images that aren't 2D, vertex inputs no `VertexFormat` matches.
+`include/shaderReflection.h` lists everything the headers define.
+
 ## Calls
 
 A program is run by passing a `ProgramCall` to `call()`. The call copies its uniform data into a ring buffer the GPU
@@ -247,7 +281,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Every `TEST(name)` in `tests/test*.cpp` and every example is its own ctest test (`ctest -L unit`, `ctest -L example`).
+Every `TEST(name)` in `tests/test*.cpp` and every example is its own ctest test (`ctest -L unit`, `ctest -L example`),
+as is every shader in `tests/shaders/reflectionErrors`, which the reflection generator must reject
+(`ctest -L reflection`).
 Tests run under the Khronos validation layer from the Vulkan SDK with synchronization validation
 (`-DPIXELKILN_TEST_VALIDATION=OFF` to disable). Validation messages are printed, but a test's result comes from its own
 checks, because older layers report false positives (see `tests/CMakeLists.txt`). Optional cache variables add variants

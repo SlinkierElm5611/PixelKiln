@@ -1,0 +1,13 @@
+// Expected error: binding 0 ('images') is an array of descriptors, PixelKiln binds one resource per binding
+#version 450
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D images[4];
+layout(set = 0, binding = 7) buffer Output {
+    vec4 values[];
+} outputData;
+
+void main()
+{
+    outputData.values[0] = texture(images[1], vec2(0.5));
+}
